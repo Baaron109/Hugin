@@ -2,6 +2,67 @@ import re
 from rapidfuzz import fuzz, process
 
 
+# Keep this list aligned with the functions accepted by backend.calculate().
+_CALC_ROUTER_FUNCTIONS = (
+    "arcsin|arccos|arctan|asin|acos|atan|sinh|cosh|tanh|sin|cos|tan|"
+    "sqrt|cbrt|pow|exp|ln|log10|log2|log|abs|round|floor|ceil|trunc|"
+    "factorial|gcd|lcm|min|max|radians|degrees"
+)
+_CALC_ROUTER_FUNC_CALL_RE = re.compile(
+    rf"\b(?:{_CALC_ROUTER_FUNCTIONS})\s*\(",
+    re.I,
+)
+_CALC_ROUTER_FUNC_WORD_RE = re.compile(
+    rf"\b(?:{_CALC_ROUTER_FUNCTIONS})\s+(?:of\s+)?-?\d",
+    re.I,
+)
+_CALC_ROUTER_RAW_RE = re.compile(r"[\d\s+\-*/().,^%!π×÷−]+")
+_CALC_ROUTER_WORD_OPERATOR_RE = re.compile(
+    r"\b(?:plus|minus|times|multiplied\s+by|divided\s+by|"
+    r"raised\s+to(?:\s+the\s+power(?:\s+of)?)?|to\s+the\s+power(?:\s+of)?|"
+    r"mod(?:ulo)?|squared|cubed)\b",
+    re.I,
+)
+_CALC_ROUTER_NL_RE = re.compile(
+    r"\b(?:\d+(?:\.\d+)?\s*(?:%|percent)\s+of\s+\d|"
+    r"(?:square|cube)\s+root\s+of\s+-?\d|"
+    r"(?:natural\s+)?log(?:arithm)?\s+of\s+-?\d|"
+    r"(?:arc\s+|inverse\s+)?(?:sine|sin|cosine|cos|tangent|tan)\s+(?:of\s+)?-?\d|"
+    r"round\s+-?\d+(?:\.\d+)?\s+to\s+\d+\s+(?:decimal|decimals|places|digits|dp)|"
+    r"-?\d+(?:\.\d+)?\s*(?:degrees?|deg|°)\s+(?:to|in|into)\s+radians?|"
+    r"-?\d+(?:\.\d+)?\s*(?:radians?|rads?)\s+(?:to|in|into)\s+degrees?)\b",
+    re.I,
+)
+_CALC_ROUTER_CONSTANT_RE = re.compile(r"\b(?:pi|tau|e)\b", re.I)
+
+
+def _looks_like_calculation(text: str) -> bool:
+    """Recognise expressions and the natural-language forms handled by calculate()."""
+    value = text.strip().casefold()
+    if not value:
+        return False
+
+    # A calculator function call is unambiguous, especially min(...) and max(...).
+    if _CALC_ROUTER_FUNC_CALL_RE.search(value):
+        return True
+
+    # Bare arithmetic and expressions containing calculator constants.
+    if _CALC_ROUTER_RAW_RE.fullmatch(value):
+        return bool(re.search(r"\d", value) or _CALC_ROUTER_CONSTANT_RE.search(value))
+
+    # Natural-language arithmetic requires numeric operands to avoid matching casual prose.
+    if _CALC_ROUTER_WORD_OPERATOR_RE.search(value):
+        return bool(re.search(r"\d", value))
+    if _CALC_ROUTER_FUNC_WORD_RE.search(value) or _CALC_ROUTER_NL_RE.search(value):
+        return True
+    if _CALC_ROUTER_CONSTANT_RE.search(value) and re.search(r"\d|[+\-*/^]", value):
+        return True
+
+    # Explicit calculator verbs are valid even when the expression is malformed;
+    # the calculator can then return its own helpful error.
+    return bool(re.search(r"\b(?:calculate|compute|evaluate|work\s+out)\b", value))
+
+
 # ============================================================
 # TYPO CORRECTION & NORMALISATION
 # ============================================================
@@ -21,6 +82,8 @@ TYPO_VOCABULARY = [
     "observer", "assistant", "yourself", "address", "honorific", "madam",
     # Desktop & Math
     "calculate", "compute", "evaluate", "multiplied", "divided", "plus", "minus",
+    "squared", "cubed", "modulo", "percent", "percentage", "factorial", "radians", "degrees",
+    "sine", "cosine", "tangent", "arcsin", "arccos", "arctan", "logarithm", "ceiling",
     "open", "launch", "start", "notepad", "calculator", "paint",
     "morning", "briefing", "daily", "summary",
     "folder", "directory", "file", "document", "spreadsheet", "presentation",
@@ -270,6 +333,21 @@ class IntentRouter:
         """
         self.helpers = helpers
 
+    # Desktop file actions (read-only: search and summarise).
+    _FOLDER_WORDS = r"(?:folder|directory|downloads?|documents?|desktop|pictures|photos|music|videos)"
+
+    def _desktop_file_intent(self, raw: str, norm: str) -> str | None:
+        has_path = bool(re.search(r'["\u201c].+?["\u201d]', raw))
+        if re.search(r"\b(?:summari[sz]e|summary\s+of|what(?:'s|\s+is)\s+in|how\s+big\s+is|size\s+of|inspect)\b", norm) and (
+                has_path or re.search(rf"\b{self._FOLDER_WORDS}\b|\bfile\b", norm)):
+            return "file_summary"
+        if re.search(r"\b(?:find|search\s+for|look\s+for|locate|where\s+is)\b", norm) and re.search(r"\bfolders?\b", norm):
+            return "folder_search"
+        if re.search(r"\b(?:find|search\s+for|look\s+for|locate)\b", norm) and re.search(
+                r"\b(?:files?|pdfs?|docx?|xlsx?|spreadsheets?|presentations?)\b|\.[a-z0-9]{2,4}\b", norm):
+            return "file_search"
+        return None
+
     def classify(self, message: str, context: dict, has_active_riddle: bool = False) -> tuple[str | None, bool, str | None]:
         """
         Returns (intent, is_functional_command, detected_topic).
@@ -283,6 +361,16 @@ class IntentRouter:
             return "window_minimize_all", True, "windows"
         if re.search(r"\b(show|list|display)\b", text) and re.search(r"\b(open )?windows?\b", text):
             return "window_list", True, "windows"
+
+        # 1a. Desktop file actions (search, summarise)
+        file_intent = self._desktop_file_intent(raw, norm)
+        if file_intent:
+            return file_intent, True, "files"
+
+        # 1b. Calculator: route math before broad keyword/fuzzy intent checks.
+        # This also ensures min(...) and max(...) are treated as math functions.
+        if _looks_like_calculation(raw):
+            return "calculator", True, "math"
 
         # 2. Observer & user identity
         if self.helpers["is_observer_update_request"](raw):
@@ -344,7 +432,11 @@ class IntentRouter:
                 return "preferences_update", True, "preferences"
 
         # 5. App launcher (guard against conversational "open up" or "start talking")
-        if re.match(r"^\s*(?:open|launch|start)\s+(?!(?:up|talking|chatting|a\s+conversation)\b).+$", raw, re.I):
+        if re.match(
+            r"^\s*(?:(?:open|launch|start|run)(?:\s+up)?|fire\s+up|boot\s+up|bring\s+up|pull\s+up)\s+"
+            r"(?!(?:up|talking|chatting|a\s+conversation|to\s+me|with\s+me|about|more|a\s+bit|and|for|\d)\b).+$",
+            raw, re.I
+        ):
             return "app_launch", True, "apps"
 
         # 6. Active riddle handling
@@ -411,12 +503,8 @@ class IntentRouter:
             if self._matches_synonyms(text, "music"):
                 return "music", True, "music"
 
-        # 10. Calculator check
-        if re.fullmatch(r"[\d\s+\-*/().]+", text):
-            return "calculator", True, "math"
-        if re.search(r"\b(calculate|compute|evaluate|work\s+out)\b", text) or (
-            re.search(r"\d", text) and re.search(r"\b(plus|minus|times|multiplied\s+by|divided\s+by|[+\-*/])\b", text)
-        ):
+        # 10. Calculator fallback (the primary check runs before broad intent rules).
+        if _looks_like_calculation(raw):
             return "calculator", True, "math"
 
         # 11. Wikipedia / encyclopedic queries

@@ -1,5 +1,8 @@
 #Requires AutoHotkey v2.0
 #SingleInstance Force
+; The normal hotkey flood protection is temporarily paused only while the
+; panel is being mouse-wheel scrolled, then automatically restored.
+ScrollHotkeyOriginalInterval := A_HotkeyInterval
 
 SetWinDelay(-1)
 ProcessSetPriority("High")
@@ -27,7 +30,31 @@ LightX := LightRawX / LightLen
 LightY := LightRawY / LightLen
 LightZ := LightRawZ / LightLen
 
+; ---- cursor light ----
+; The light now comes from the mouse cursor. LightX/Y/Z above are only the
+; starting values (and what you get if LightFollowCursor is false).
+LightFollowCursor := true
+LightInPlane      := 0.76   ; sideways strength when the cursor is far (old light was ~0.76)
+LightNearDist     := 160    ; cursor closer than this px swings the light toward the front
+LightEase         := 0.18   ; 0..1, lower = lazier light, higher = snappier
+LightSX := LightX           ; smoothed sideways light (internal)
+LightSY := LightY
+
+; ---- light extras ----
+BackRimStrength := 0.70     ; dim back-light on the edge AWAY from the cursor (0 = off)
+GlintOn         := true     ; an occasional bright sparkle sweeping across the lit side
+GlintEveryMs    := 14000    ; gap between sweeps
+GlintDurMs      := 900      ; how long one sweep takes
+GlintStrength   := 0.55
+LightGlintPos   := -9.0     ; (internal) sweep position, -9 = idle
+EyeGlintOn      := true     ; tiny catch-light in the pupil, on the side facing the cursor
+EyeGlintColor   := 0x505050 ; catch-light colour, normal RGB hex like CSS (0xFFFFFF white, 0xFFE9A8 warm, 0x9FE8FF icy)
+
 RimStrength := 0.15
+
+; Organic light variation: a slow global flicker plus finer per-cell noise.
+LightFlickerStrength := 0.075
+LightNoiseStrength   := 0.095
 
 ; ---- interaction tuning ----
 PetSlowSpeed   := 7        ; cursor px/frame at or below this, over him = petting
@@ -40,7 +67,9 @@ BounceDamping  := 0.78     ; speed kept after hitting a screen edge
 DoubleClickMs  := 380
 HideSeekMinMs  := 70000    ; random gap between hide-and-seek rounds
 HideSeekMaxMs  := 160000
-WeatherPollMs  := 900000   ; how often to ask the backend about rain (15 min)
+WeatherPollMs  := 240000   ; how often to ask the backend about rain (4 min)
+DuePollMs      := 5000     ; how often to ask the backend for due reminders/timers/alarms
+ReminderAwakeUntil := 0    ; keeps him from dozing off right after announcing a reminder
 
 
 ; ==============================================================================
@@ -48,6 +77,16 @@ WeatherPollMs  := 900000   ; how often to ask the backend about rain (15 min)
 ; ==============================================================================
 
 BackendPID := 0
+BackendMisses := 0
+BackendHealthRequest := 0
+BackendHealthBusy := false
+BackendRestarting := false
+BackendRecovering := false
+ChatRequest := 0
+ChatRequestPurpose := ""
+ChatRequestBusy := false
+DueRequest := 0
+DueRequestBusy := false
 
 pythonPath := A_ScriptDir "\venv\Scripts\pythonw.exe"
 backendPath := A_ScriptDir "\backend.py"
@@ -60,21 +99,33 @@ if !FileExist(backendPath) {
     ExitApp()
 }
 
-try {
-
-    Run(
-        '"' pythonPath '" "' backendPath '"',
-        A_ScriptDir,
-        "Hide",
-        &BackendPID
-    )
-
-} catch Error as e {
-
-    MsgBox("Could not start the Python backend.`n`n" e.Message)
-    ExitApp()
+StartBackend() {
+    global BackendPID, pythonPath, backendPath, BackendRestarting
+    if (BackendRestarting)
+        return false
+    BackendRestarting := true
+    try {
+        Run(
+            '"' pythonPath '" "' backendPath '"',
+            A_ScriptDir,
+            "Hide",
+            &newPID
+        )
+        BackendPID := newPID
+        BackendRestarting := false
+        return true
+    } catch Error as e {
+        BackendRestarting := false
+        BackendPID := 0
+        OutputDebug("Observer: backend start failed: " e.Message)
+        return false
+    }
 }
 
+if !StartBackend() {
+    MsgBox("Could not start the Python backend. Check your Python environment and backend.py.")
+    ExitApp()
+}
 
 ; ==============================================================================
 ; MONITOR
@@ -226,26 +277,31 @@ Palettes := [
     ; ORIGINAL DEFAULT — UNCHANGED
     MakePalette("Sage",       0xCCD5AE, 0x94A38B, 0x63826B, 0x586F53, 0x3D4F3A, 0x1A211B, 0xFEF9E1),
 
+    ; GOLDEN YELLOW AND BROWN
+    MakePalette("Honey",      0xF7E1A1, 0xE5BE5C, 0xC0922F, 0x8A6726, 0x52401F, 0x1B150B, 0xFFF6DC),
+
     ; WARM EARTHY TONES
     MakePalette("Terracotta", 0xF2C6A0, 0xD98F70, 0xB96552, 0x87483F, 0x4E2D32, 0x1D1116, 0xFCE8D5),
 
-    ; COOL AQUATIC TONES
-    MakePalette("Ocean",      0xA8DADC, 0x5FA8B8, 0x347C91, 0x20566C, 0x123747, 0x071923, 0xEAFBFA),
+    ; DEEP CRIMSON AND WINE
+    MakePalette("Cherry",     0xF2A9B0, 0xD9546A, 0xA8284A, 0x751C3A, 0x441328, 0x180A12, 0xFCE3E8),
 
-    ; SOFT LAVENDER AND PLUM
-    MakePalette("Wisteria",   0xE4D7F5, 0xB9A4D8, 0x8A75B5, 0x625184, 0x3D315B, 0x171321, 0xF7F0FF),
+    ; CLEAN WHITE / BRIGHT (low contrast, light overall)
+    MakePalette("Snow",       0xFFFFFF, 0xF3F5F8, 0xE2E6EC, 0xCBD1DA, 0xAEB5C0, 0x2A2E35, 0xFFFFFF),
 
-    ; DUSTY PINK AND BURGUNDY
-    MakePalette("Rose",       0xF6C6D0, 0xE78FA6, 0xC85D83, 0x8F3F69, 0x512B4B, 0x1C101C, 0xFCEBF0),
-
-    ; CARAMEL AND DARK CHOCOLATE
-    MakePalette("Espresso",   0xD9C3A5, 0xB99A75, 0x8A7057, 0x5C4A3C, 0x342A25, 0x100D0B, 0xF5EBDD)
+    ; NEUTRAL CHARCOAL (mostly dark, bright highlight only)
+    MakePalette("Charcoal",   0xE6E6E8, 0x5C5C62, 0x3E3E43, 0x2C2C30, 0x1E1E21, 0x0A0A0B, 0xE6E6E8)
 ]
 
 ; remembered between runs
 SettingsFile := A_ScriptDir "\observer_settings.ini"
 
 PalIdx := 1
+
+; dialogue text selection state (a press only becomes a selection once dragged)
+SelectionActive   := false
+SelectionDragging := false
+SelectionPending  := false
 
 savedPal := IniRead(SettingsFile, "Appearance", "Palette", "Sage")
 
@@ -281,6 +337,18 @@ PupilGlyph := CreateGlyphBitmap(
     CellW,
     CellH,
     0x101010,
+    255
+)
+
+; Solid block in the catch-light colour (only a 4x4 corner of it is ever drawn).
+EyeGlintGlyph := CreateGlyphBitmap(
+    " ",
+    PalRef(EyeGlintColor),
+    255,
+    hCreatureFont,
+    CellW,
+    CellH,
+    PalRef(EyeGlintColor),
     255
 )
 
@@ -482,8 +550,11 @@ HistLines := []
 TypedText := ""
 ScrollOff := 0
 Thinking := false
+ClearConfirm := false   ; inline yes/no confirmation for clearing the dialogue
 
 TextGlyphs := Map()
+SelectedTextGlyphs := Map()
+RuleGlyphs := Map()  ; cached pixel-drawn horizontal rules
 TextKindCols := [
     0x00AED5CC,   ; 1 creature text
     0x008BA394,   ; 2 your text
@@ -493,7 +564,8 @@ TextKindCols := [
 ]
 
 PanelCols := Min(56, Floor((ScreenW - 32) / CharW), Floor((MaxBufW - 80) / CharW))
-PanelRows := Min(34, Floor((ScreenH - 32) / CharH), Floor((MaxBufH - 80) / CharH))
+PanelPad := 1           ; extra blank rows added to the bottom of the panel
+PanelRows := Min(34, Floor((ScreenH - 32) / CharH), Floor((MaxBufH - 80) / CharH)) + PanelPad
 PanelCol0 := 3          ; grid column where the panel starts (1-based)
 PanelRow0 := 2
 
@@ -514,8 +586,17 @@ PanelPrevL := false     ; left button state last frame (for click detection)
 ; ---- palette picker: solid colour blocks along the bottom of the panel ----
 ; Coordinates are panel text columns/rows (same system the text layout uses).
 SwatchGlyphs := Map()
+SwatchRaise := 0        ; rows to lift the palette up from the panel bottom (0 = bottom)
+; Box width / gap are chosen so the leftover space is even -> exactly centred,
+; leaving room for a 1-cell dark backdrop margin around the boxes.
 SwatchGap := 1
-SwatchW := Min(6, Max(2, (PanelCols - 6 + SwatchGap) // Palettes.Length - SwatchGap))
+SwatchW := 2
+for gap in [1, 2] {
+    SwatchGap := gap
+    SwatchW := Min(6, Max(2, (PanelCols - 8 + gap) // Palettes.Length - gap))
+    if (Mod(PanelCols - 6 - (Palettes.Length * SwatchW + (Palettes.Length - 1) * gap), 2) = 0)
+        break
+}
 SwatchTotal := Palettes.Length * SwatchW + (Palettes.Length - 1) * SwatchGap
 SwatchC0 := 4 + Max(0, (PanelCols - 6 - SwatchTotal) // 2)   ; centred under the text
 
@@ -536,7 +617,13 @@ Beh := {
     hopping: false, hopV: 0.0, hopOff: 0.0,
     sleepGrace: 0,
     bubble: "", bubbleKind: 4, bubbleUntil: 0,
-    raining: false, rainForce: false, umb: 0.0, umbN: 0, cvC: 0.0, hX: 0.0, hY: 0.0, cvL: 0.0, cvR: 0.0, cvT: 0.0,
+    raining: false, rainForce: false, stormy: false, windy: false,
+    thunderForce: false, windForce: false, lightningUntil: 0, nextLightning: 0,
+    lightningX: 0.0, lightningY: 0.0, lightningSide: 1, lightningStart: 0, bolt: 0,
+    clockStart: 0, clockUntil: 0,
+    hp: 0.0, hpV: 0.0, lastBob: 0, beatMs: 520.0,
+    windShelterOn: false, windShelterX: 0.0, windShelterY: 0.0, windShelterSide: 0,
+    umb: 0.0, umbN: 0, cvC: 0.0, hX: 0.0, hY: 0.0, cvL: 0.0, cvR: 0.0, cvT: 0.0,
     shelterOn: false, shelterL: 0, shelterT: 0, shelterR: 0, shelterB: 0,
     nextHide: 0, hsHwnd: 0, hsSide: 1, hsY: 0.0, hsPhase: 0, hsUntil: 0, hsPeeks: 0,
     clipOn: false, clipL: 0, clipT: 0, clipR: 0, clipB: 0,
@@ -549,11 +636,24 @@ Beh.nextGrumble := A_TickCount + Random(14000, 28000)
 Beh.nextBlink := A_TickCount + Random(3500, 8000)
 Beh.nextYawn := A_TickCount + Random(40000, 90000)
 
+; Music listening: headphones + head bob. See the MUSIC section further down.
+Music := {
+    on: false, hits: 0, lastSeen: 0, audibleUntil: 0, nextScan: 0, nextInit: 0,
+    meter: 0, mgr: 0, avg: 0.0, prev: 0.0, lastBeat: 0, noteSide: 1
+}
+MusicEnabled := true
+MusicBrowserAnyAudio := false   ; true = ANY audio in a browser counts as music (videos too)
+YtMusicCache := Map()      ; YouTube title -> "music" / "other" (answers from the backend)
+YtMusicNextTry := 0
+MediaNextTry := 0           ; Windows media-session lookups (Spotify, Apple Music, browsers ...)
+MediaLast := ""
+
 Parts := []
 PropGlyphs := Map()
 
 ; prop colours (COLORREF): 1 body, 2 soft, 3 dim, 4 white, 5 rain blue, 6 pink, 7 amber
-PropCols := [0x00AED5CC, 0x008BA394, 0x00536F58, 0x00E1F9FE, 0x00D0A87A, 0x008A7AE0, 0x0050B4E8, 0x00141414, 0x00606060]
+; 10 lightning core (bright yellow), 11 lightning glow (amber), 12 headphone band, 13 headphone cups, 12 lightning outer haze
+PropCols := [0x00AED5CC, 0x008BA394, 0x00536F58, 0x00E1F9FE, 0x00D0A87A, 0x008A7AE0, 0x0050B4E8, 0x00141414, 0x00606060, 0x0070F0FF, 0x0020B4F0, 0x00D2D2D2, 0x00150F0F]
 
 ApplyPaletteTables()    ; point text + prop colours at the saved palette
 
@@ -596,15 +696,17 @@ $Esc:: {
         StartSpeechClose()
         return
     }
+    Send "{Esc}"
 }
 
 #HotIf PanelSettled
 Enter::SendDialogue()
 NumpadEnter::SendDialogue()
 ^v::PasteIntoPanel()
+^c::CopySelectedDialogue()
 #HotIf PanelSettled && MouseOverPanel()
-WheelUp::ScrollPanel(3)
-WheelDown::ScrollPanel(-3)
+WheelUp::PanelWheelScroll(3)
+WheelDown::PanelWheelScroll(-3)
 #HotIf
 
 ; ==============================================================================
@@ -614,87 +716,181 @@ WheelDown::ScrollPanel(-3)
 BackendReady := false
 
 CheckBackend() {
-
     global BackendReady
-
     try {
-
         whr := ComObject("WinHttp.WinHttpRequest.5.1")
-
-        whr.Open(
-            "GET",
-            "http://127.0.0.1:8765/health",
-            false
-        )
-
-        whr.SetTimeouts(1000, 1000, 1000, 1000)
-
+        whr.SetTimeouts(500, 500, 1000, 1500)
+        whr.Open("GET", "http://127.0.0.1:8765/health", false)
         whr.Send()
-
         BackendReady := (whr.Status = 200)
-
     } catch {
-
         BackendReady := false
     }
 }
 
-
-; Wait for Python to finish loading its semantic model.
-
 WaitForBackend() {
-
     global BackendReady
-
     attempts := 0
-    maxAttempts := 180
-
-    while (attempts < maxAttempts) {
-
+    while (attempts < 180) {
         CheckBackend()
-
         if (BackendReady)
             return true
-
         attempts++
-
         Sleep(1000)
     }
-
     return false
 }
 
-
-AskCreature(userText) {
-
+; All user-facing requests are asynchronous: no network wait on the animation thread.
+StartCreatureRequest(userText, purpose := "chat") {
+    global ChatRequest, ChatRequestPurpose, ChatRequestBusy, BackendReady, Thinking
+    if (ChatRequestBusy)
+        return false
     try {
-
         whr := ComObject("WinHttp.WinHttpRequest.5.1")
-
         whr.SetTimeouts(3000, 3000, 10000, 30000)
-
-        whr.Open(
-            "POST",
-            "http://127.0.0.1:8765",
-            false
-        )
-
-        whr.SetRequestHeader(
-            "Content-Type",
-            "text/plain; charset=utf-8"
-        )
-
+        whr.Open("POST", "http://127.0.0.1:8765", true)
+        whr.SetRequestHeader("Content-Type", "text/plain; charset=utf-8")
+        ChatRequest := whr
+        ChatRequestPurpose := purpose
+        ChatRequestBusy := true
         whr.Send(userText)
-
-        if (whr.Status != 200)
-            return "Backend error: HTTP " whr.Status
-
-        return whr.ResponseText
-
+        SetTimer(PollCreatureRequest, 40)
+        return true
     } catch Error as e {
-
-        return "Backend connection error: " e.Message
+        ChatRequest := 0
+        ChatRequestPurpose := ""
+        ChatRequestBusy := false
+        BackendReady := false
+        if (purpose = "chat") {
+            Thinking := false
+            AppendDialogueMessage("observer", "I couldn't reach my backend. I'm checking it and will try to restart it if needed.")
+        }
+        RequestBackendRecovery()
+        return false
     }
+}
+
+PollCreatureRequest() {
+    global ChatRequest, ChatRequestPurpose, ChatRequestBusy, BackendReady, Thinking
+    if (!ChatRequestBusy || !IsObject(ChatRequest)) {
+        SetTimer(PollCreatureRequest, 0)
+        return
+    }
+    try {
+        if (!ChatRequest.WaitForResponse(0))
+            return
+        status := ChatRequest.Status
+        reply := (status = 200) ? ChatRequest.ResponseText : "Backend error: HTTP " status
+        purpose := ChatRequestPurpose
+        ChatRequest := 0
+        ChatRequestPurpose := ""
+        ChatRequestBusy := false
+        SetTimer(PollCreatureRequest, 0)
+        BackendReady := (status = 200)
+        if (purpose = "briefing") {
+            ShowSpeechBubble(reply, true)
+        } else {
+            Thinking := false
+            isBriefingReply := InStr(reply, "[[OBSERVER_BRIEFING_RULE_V1]]") > 0
+            AppendDialogueMessage("observer", reply, isBriefingReply)
+        }
+    } catch {
+        purpose := ChatRequestPurpose
+        ChatRequest := 0
+        ChatRequestPurpose := ""
+        ChatRequestBusy := false
+        SetTimer(PollCreatureRequest, 0)
+        BackendReady := false
+        if (purpose = "chat") {
+            Thinking := false
+            AppendDialogueMessage("observer", "I lost my connection. I'm checking the backend.")
+        }
+        RequestBackendRecovery()
+    }
+}
+
+; A failed chat transport triggers an immediate health probe instead of
+; waiting for the regular 30-second monitor. Seed one miss so that a failed
+; probe reaches the existing two-miss restart threshold.
+RequestBackendRecovery() {
+    global BackendMisses
+    if (BackendMisses < 1)
+        BackendMisses := 1
+    StartBackendHealthCheck()
+}
+
+StartBackendHealthCheck() {
+    global BackendHealthRequest, BackendHealthBusy
+    if (BackendHealthBusy)
+        return
+    try {
+        whr := ComObject("WinHttp.WinHttpRequest.5.1")
+        whr.SetTimeouts(500, 500, 1000, 1500)
+        whr.Open("GET", "http://127.0.0.1:8765/health", true)
+        BackendHealthRequest := whr
+        BackendHealthBusy := true
+        whr.Send()
+        SetTimer(FinishBackendHealthCheck, 100)
+    } catch {
+        BackendHealthRequest := 0
+        BackendHealthBusy := false
+        HandleBackendHealthFailure()
+    }
+}
+
+FinishBackendHealthCheck() {
+    global BackendHealthRequest, BackendHealthBusy, BackendReady, BackendMisses, BackendRecovering
+    if (!BackendHealthBusy || !IsObject(BackendHealthRequest)) {
+        SetTimer(FinishBackendHealthCheck, 0)
+        return
+    }
+    try {
+        if (!BackendHealthRequest.WaitForResponse(0))
+            return
+        ok := (BackendHealthRequest.Status = 200)
+        BackendHealthRequest := 0
+        BackendHealthBusy := false
+        SetTimer(FinishBackendHealthCheck, 0)
+        if (ok) {
+            BackendReady := true
+            BackendMisses := 0
+            if (BackendRecovering) {
+                BackendRecovering := false
+                AppendDialogueMessage("observer", "I'm back! Sorry about that.")
+            }
+        } else {
+            HandleBackendHealthFailure()
+        }
+    } catch {
+        BackendHealthRequest := 0
+        BackendHealthBusy := false
+        SetTimer(FinishBackendHealthCheck, 0)
+        HandleBackendHealthFailure()
+    }
+}
+
+HandleBackendHealthFailure() {
+    global BackendReady, BackendMisses, BackendPID, BackendRecovering
+    BackendReady := false
+    BackendMisses++
+    if (BackendMisses < 2)
+        return
+    if (BackendPID && ProcessExist(BackendPID)) {
+        try ProcessClose(BackendPID)
+    }
+    BackendPID := 0
+    if StartBackend() {
+        BackendMisses := 0
+        BackendRecovering := true
+        AppendDialogueMessage("observer", "One second... I fainted, but I'm restarting my backend.")
+        SetTimer(MonitorBackend, -1500)
+    }
+}
+
+MonitorBackend() {
+    StartBackendHealthCheck()
+    SetTimer(MonitorBackend, -30000)
 }
 
 
@@ -703,11 +899,13 @@ AskCreature(userText) {
 ; ==============================================================================
 
 SetTimer(UpdateLoop, 16)
+SetTimer(MonitorBackend, -30000)
 
 ; Wait for the backend before requesting the morning briefing.
 
 SetTimer(ShowMorningBriefing, -1000)
 SetTimer(PollWeather, -15000)
+SetTimer(PollDueReminders, -20000)
 
 
 ShowMorningBriefing() {
@@ -721,9 +919,7 @@ ShowMorningBriefing() {
         return
     }
 
-    reply := AskCreature("__MORNING__")
-
-    ShowSpeechBubble(reply)
+    StartCreatureRequest("__MORNING__", "briefing")
 }
 
 
@@ -919,6 +1115,19 @@ UpdateLoop() {
 
             CenterX += VelX
             CenterY += VelY
+        }
+
+        else if (Beh.windShelterOn) {
+
+            ; Huddle just outside the chosen side of the open window.
+            VelX += (Beh.windShelterX - CenterX) * 0.004
+            VelY += (Beh.windShelterY - CenterY) * 0.003
+            VelX *= 0.78
+            VelY *= 0.82
+            CenterX += VelX
+            CenterY += VelY
+            CenterX := Clamp(CenterX, BoundLeft, BoundRight)
+            CenterY := Clamp(CenterY, BoundTop, BoundBottom)
         }
 
         else if (Beh.shelterOn) {
@@ -1184,12 +1393,12 @@ ToggleDialoguePanel() {
 
 StartSpeechOpen() {
     global PanelOn, PanelTarget, PanelM, PanelM2, PanelV, PanelV2
-    global PanelSettled, PanelDirty, FlightState, ClockGui, IsGrabbed
+    global PanelSettled, PanelDirty, FlightState, IsGrabbed, Beh
 
     if (FlightState != 0 || PanelOn)
         return
 
-    ClockGui.Hide()
+    Beh.clockUntil := 0
     IsGrabbed := false
 
     ResetBehaviours()
@@ -1271,16 +1480,16 @@ OnPanelChar(hook, ch) {
 }
 
 OnPanelKey(hook, vk, sc) {
-    global TypedText, PanelDirty, PanelRows
+    global TypedText, PanelDirty, PanelRows, PanelPad
 
     if (vk = 8) {
         TypedText := SubStr(TypedText, 1, -1)
         PanelDirty := true
     }
     else if (vk = 33)
-        ScrollPanel(PanelRows - 10)
+        ScrollPanel(PanelRows - PanelPad - 14)
     else if (vk = 34)
-        ScrollPanel(-(PanelRows - 10))
+        ScrollPanel(-(PanelRows - PanelPad - 14))
     else if (vk = 38)
         ScrollPanel(1)
     else if (vk = 40)
@@ -1295,10 +1504,145 @@ PasteIntoPanel() {
     PanelDirty := true
 }
 
-ScrollPanel(delta) {
-    global ScrollOff, HistLines, PanelRows, PanelDirty
+BeginDialogueSelection() {
+    global mx, my, SelectionActive, SelectionDragging, SelectionPending
+    global SelectionAnchorLine, SelectionAnchorCol
+    global SelectionEndLine, SelectionEndCol, PanelDirty
 
-    maxOff := Max(0, HistLines.Length - (PanelRows - 8))
+    ; Any new press drops the previous selection (like a normal text field).
+    if (SelectionActive) {
+        SelectionActive := false
+        PanelDirty := true
+    }
+
+    SelectionDragging := false
+    SelectionPending := false
+
+    if (!GetDialogueTextPosition(mx, my, &line, &col))
+        return
+
+    ; Don't select anything yet: a plain click stays a click. The selection
+    ; only starts once the mouse is dragged onto a different character.
+    SelectionPending := true
+    SelectionDragging := true
+    SelectionAnchorLine := line
+    SelectionAnchorCol := col
+    SelectionEndLine := line
+    SelectionEndCol := col
+}
+
+UpdateDialogueSelection() {
+    global mx, my, SelectionEndLine, SelectionEndCol, PanelDirty
+    global SelectionActive, SelectionPending
+    global SelectionAnchorLine, SelectionAnchorCol
+
+    if (GetDialogueTextPosition(mx, my, &line, &col)) {
+
+        if (SelectionPending) {
+            if (line = SelectionAnchorLine && col = SelectionAnchorCol)
+                return          ; still on the pressed character: just a click so far
+
+            SelectionPending := false
+            SelectionActive := true
+            SelectionEndLine := line
+            SelectionEndCol := col
+            PanelDirty := true
+            return
+        }
+
+        if (line != SelectionEndLine || col != SelectionEndCol) {
+            SelectionEndLine := line
+            SelectionEndCol := col
+            PanelDirty := true
+        }
+    }
+}
+
+GetDialogueTextPosition(x, y, &line, &col) {
+    global WorkLeft, WorkTop, CharW, CharH
+    global PanelCol0, PanelRow0, PanelRows, PanelPad
+    global HistLines, ScrollOff
+
+    c := Floor((x - WorkLeft) / CharW) + 1
+    r := Floor((y - WorkTop) / CharH) + 1
+    pc := c - PanelCol0 + 1
+    pr := r - PanelRow0 + 1
+
+    nr := PanelRows - PanelPad
+    historyRows := nr - 12
+
+    ; History occupies panel rows 4 through (nr - 9).
+    if (pr < 4 || pr > 3 + historyRows)
+        return false
+
+    total := HistLines.Length
+    startIdx := Max(0, total - historyRows - ScrollOff)
+    line := startIdx + pr - 3
+
+    if (line < 1 || line > total)
+        return false
+
+    col := Clamp(pc - 3, 1, Max(1, StrLen(HistLines[line][2])))
+    return true
+}
+
+CopySelectedDialogue() {
+    global SelectionActive, SelectionAnchorLine, SelectionAnchorCol
+    global SelectionEndLine, SelectionEndCol, HistLines
+
+    if (!SelectionActive)
+        return
+
+    aLine := SelectionAnchorLine
+    aCol := SelectionAnchorCol
+    bLine := SelectionEndLine
+    bCol := SelectionEndCol
+
+    aPos := (aLine - 1) * 100000 + aCol
+    bPos := (bLine - 1) * 100000 + bCol
+
+    if (aPos > bPos) {
+        tmp := aLine, aLine := bLine, bLine := tmp
+        tmp := aCol, aCol := bCol, bCol := tmp
+    }
+
+    copied := ""
+    Loop (bLine - aLine + 1) {
+        lineNo := aLine + A_Index - 1
+        lineText := HistLines[lineNo][2]
+        fromCol := (lineNo = aLine) ? aCol : 1
+        toCol := (lineNo = bLine) ? bCol : StrLen(lineText)
+
+        if (toCol >= fromCol)
+            copied .= SubStr(lineText, fromCol, toCol - fromCol + 1)
+
+        if (lineNo < bLine)
+            copied .= "`r`n"
+    }
+
+    A_Clipboard := copied
+}
+
+PanelWheelScroll(delta) {
+    ; Mouse-wheel events can arrive in rapid bursts. Temporarily disable only
+    ; the flood-warning interval while scrolling, then restore its prior value
+    ; after 800 ms without another wheel event.
+    global ScrollHotkeyOriginalInterval
+
+    A_HotkeyInterval := 0
+    SetTimer(RestoreScrollHotkeyFloodProtection, -800)
+    ScrollPanel(delta)
+}
+
+RestoreScrollHotkeyFloodProtection() {
+    global ScrollHotkeyOriginalInterval
+    A_HotkeyInterval := ScrollHotkeyOriginalInterval
+}
+
+ScrollPanel(delta) {
+    global ScrollOff, HistLines, PanelRows, PanelPad, PanelDirty
+
+    maxOff := Max(0, HistLines.Length - (PanelRows - PanelPad - 12))
     ScrollOff := Clamp(ScrollOff + delta, 0, maxOff)
     PanelDirty := true
 }
@@ -1321,6 +1665,7 @@ MouseOverPanel() {
 StepPanel() {
     global PanelOn, PanelTarget, PanelM, PanelM2, PanelV, PanelV2
     global PanelSettled, PanelDirty, PanelLastCursor, PanelPrevL
+    global SelectionDragging, SelectionPending
 
     ; Width spring: underdamped -> overshoots and wobbles.
     PanelV += (PanelTarget - PanelM) * 0.04
@@ -1363,28 +1708,67 @@ StepPanel() {
     if (lNow && !PanelPrevL && PanelSettled)
         HandlePanelClick()
 
+    if (lNow && SelectionDragging && PanelSettled)
+        UpdateDialogueSelection()
+
+    if (!lNow && PanelPrevL) {
+        SelectionDragging := false
+        SelectionPending := false       ; released without dragging = plain click, nothing selected
+    }
+
     PanelPrevL := lNow
 }
 
 HandlePanelClick() {
     global mx, my, WorkLeft, WorkTop, CharW, CharH
-    global PanelCol0, PanelRow0, PalIdx, PanelDirty
+    global PanelCol0, PanelRow0, PanelCols, PalIdx, PanelDirty, ClearConfirm
 
     c := Floor((mx - WorkLeft) / CharW) + 1
     r := Floor((my - WorkTop) / CharH) + 1
+
+    ; Header controls are drawn as part of the panel, not a separate window.
+    tc := PanelCols - 6
+    headerStartCol := PanelCol0 + 3
+    if (r = PanelRow0 + 1) {
+        if (ClearConfirm) {
+            controls := "[YES] [NO]"
+            yesStartCol := headerStartCol + tc - StrLen(controls)
+            noStartCol := yesStartCol + 6
+            if (c >= yesStartCol && c < yesStartCol + 5) {
+                ClearDialogueChat(true)
+                return
+            }
+            if (c >= noStartCol && c < noStartCol + 4) {
+                ClearConfirm := false
+                PanelDirty := true
+                return
+            }
+        } else {
+            clearLabel := (tc >= 20) ? "[CLEAR]" : "CLR"
+            clearStartCol := headerStartCol + tc - StrLen(clearLabel)
+            if (c >= clearStartCol && c < clearStartCol + StrLen(clearLabel)) {
+                ClearDialogueChat()
+                return
+            }
+        }
+    }
 
     k := SwatchAt(c - PanelCol0 + 1, r - PanelRow0 + 1, true)
 
     if (k && k != PalIdx) {
         ApplyPalette(k)
         PanelDirty := true
+        return
     }
+
+    ; Start a text selection when the click lands in the visible history.
+    BeginDialogueSelection()
 }
 
-; Which swatch (if any) occupies this panel text cell? The chosen palette's block
-; is two rows tall, the others one row; clicks accept either row for any block.
+; Which swatch (if any) occupies this panel text cell? Each palette is an outlined
+; box one row tall; the selected one is drawn in full colour, the rest muted.
 SwatchAt(pc, pr, forClick := false) {
-    global Palettes, PalIdx, PanelRows, SwatchW, SwatchGap, SwatchC0
+    global Palettes, PalIdx, PanelRows, SwatchW, SwatchGap, SwatchC0, SwatchRaise
 
     if (pc < SwatchC0)
         return 0
@@ -1396,24 +1780,94 @@ SwatchAt(pc, pr, forClick := false) {
     if (k > Palettes.Length || Mod(rel, step) >= SwatchW)
         return 0
 
-    if (pr = PanelRows - 1)
-        return k
-
-    if (pr = PanelRows - 2 && (k = PalIdx || forClick))
+    ; every palette is a 1-row outlined box near the bottom of the panel
+    if (pr = PanelRows - 2 - SwatchRaise)
         return k
 
     return 0
 }
 
-SwatchGlyph(k) {
-    global SwatchGlyphs, Palettes, hPanelFont, CellW, CellH
+; Is this panel cell inside the dark rectangle behind the palette boxes?
+InSwatchBackdrop(pc, pr) {
+    global PanelRows, SwatchW, SwatchGap, SwatchC0, SwatchTotal, SwatchRaise
 
-    if (SwatchGlyphs.Has(k))
-        return SwatchGlyphs[k]
+    return (pc >= SwatchC0 - 1 && pc <= SwatchC0 + SwatchTotal
+        && pr >= PanelRows - 3 - SwatchRaise && pr <= PanelRows - 1 - SwatchRaise)
+}
 
-    ; a blank cell whose background is the swatch colour = a solid block
-    g := CreateGlyphBitmap(" ", 0x00FFFFFF, 255, hPanelFont, CellW, CellH, Palettes[k].sw, 255)
-    SwatchGlyphs[k] := g
+BackdropGlyph() {
+    global SwatchGlyphs, Palettes, PalIdx, hPanelFont, CellW, CellH
+
+    key := "backdrop|" PalIdx
+
+    if (SwatchGlyphs.Has(key))
+        return SwatchGlyphs[key]
+
+    g := CreateGlyphBitmap(" ", 0x00FFFFFF, 255, hPanelFont, CellW, CellH, DimCol(Palettes[PalIdx].bg, 0.35), 255)
+    SwatchGlyphs[key] := g
+
+    return g
+}
+
+; Scale a COLORREF's brightness (f < 1 = darker / more muted).
+DimCol(ref, f) {
+    r := Round((ref & 0xFF) * f)
+    g := Round(((ref >> 8) & 0xFF) * f)
+    b := Round(((ref >> 16) & 0xFF) * f)
+    return (b << 16) | (g << 8) | r
+}
+
+; Glyph for one cell of a palette box (pc/pr = panel column/row). Drawn as plain
+; pixels (no text): solid fill, with a 2px outline along the box's outer edge.
+; Selected box = full palette colour + bright outline; others = dark and muted.
+SwatchGlyph(k, pc, pr) {
+    global SwatchGlyphs, Palettes, PalIdx, CellW, CellH, hDC
+    global PanelRows, SwatchW, SwatchGap, SwatchC0, SwatchRaise
+
+    sel := (k = PalIdx)
+    cx := Mod(pc - SwatchC0, SwatchW + SwatchGap)
+
+    left := (cx = 0)
+    right := (cx = SwatchW - 1)
+    top := (pr = PanelRows - 2 - SwatchRaise)       ; single-row box: its one row is both
+    bottom := top                                   ; the top and the bottom edge
+
+    key := k "|" (sel ? 1 : 0) "|" (left ? 1 : 0) (right ? 1 : 0) (top ? 1 : 0) (bottom ? 1 : 0)
+
+    if (SwatchGlyphs.Has(key))
+        return SwatchGlyphs[key]
+
+    P := Palettes[k]
+
+    fillCol := sel ? P.sw : DimCol(P.sw, 0.30)
+    lineCol := sel ? P.hi : DimCol(P.sw, 0.60)
+
+    gDC := DllCall("CreateCompatibleDC", "Ptr", hDC, "Ptr")
+    gBI := CreateDIBHeader(CellW, CellH)
+    gBits := 0
+    gBM := DllCall("CreateDIBSection", "Ptr", gDC, "Ptr", gBI, "UInt", 0,
+        "Ptr*", &gBits, "Ptr", 0, "UInt", 0, "Ptr")
+    oldBM := DllCall("SelectObject", "Ptr", gDC, "Ptr", gBM, "Ptr")
+
+    ; COLORREF (BGR) -> opaque 0xAARRGGBB
+    fillPx := 0xFF000000 | ((fillCol & 0xFF) << 16) | (fillCol & 0xFF00) | ((fillCol >> 16) & 0xFF)
+    linePx := 0xFF000000 | ((lineCol & 0xFF) << 16) | (lineCol & 0xFF00) | ((lineCol >> 16) & 0xFF)
+
+    t := 2          ; outline thickness in pixels
+    y := 0
+    while (y < CellH) {
+        x := 0
+        while (x < CellW) {
+            edge := (left && x < t) || (right && x >= CellW - t)
+                 || (top && y < t) || (bottom && y >= CellH - t)
+            NumPut("UInt", edge ? linePx : fillPx, gBits, (y * CellW + x) * 4)
+            x++
+        }
+        y++
+    }
+
+    g := {dc: gDC, bm: gBM, oldBM: oldBM, oldFn: 0}
+    SwatchGlyphs[key] := g
 
     return g
 }
@@ -1429,6 +1883,8 @@ RenderBlob() {
     global WorkLeft, WorkTop, WorkRight, WorkBottom
     global CharW, CharH, CellW, CellH, GridCols, GridRows
     global BodyRadius, LightX, LightY, LightZ, RimStrength
+    global LightFlickerStrength, LightNoiseStrength
+    global BackRimStrength, GlintOn, LightGlintPos, EyeGlintOn, EyeGlintGlyph
     global Glyphs, EyeWhiteGlyph, PupilGlyph, LimbGlyphs
     global FrameDC, FrameBits, MaxBufW, MaxBufH
     global Hwnd, hDC, ptDst, ptSrc, szWin, blend
@@ -1458,6 +1914,8 @@ RenderBlob() {
     settled := PanelSettled
 
     rowsData := settled ? BuildPanelRows() : ""
+
+    UpdateCursorLight(cx, cy)
 
     mouseAngle := ATan2(my - cy, mx - cx)
     pupilX := cx + Cos(mouseAngle) * 8 * eyeS
@@ -1557,6 +2015,8 @@ RenderBlob() {
                         ch := " "
                         kind := 3
                         swIdx := 0
+                        inBd := false
+                        dialogueCell := false
 
                         if (settled) {
 
@@ -1565,20 +2025,29 @@ RenderBlob() {
 
                             if (pc >= 4 && pc <= PanelCols - 3 && pr >= 1 && pr <= PanelRows) {
 
+                                dialogueCell := true
                                 row := rowsData[pr]
                                 ch := SubStr(row[2], pc - 3, 1)
                                 kind := row[1]
 
-                                if (ch = "" || ch = " ") {
+                                if ((ch = "" || ch = " ") && kind != 6) {
                                     ch := " "
                                     kind := 3
                                 }
 
                                 swIdx := SwatchAt(pc, pr)
+                                inBd := InSwatchBackdrop(pc, pr)
                             }
                         }
 
-                        gDC := swIdx ? SwatchGlyph(swIdx).dc : GetTextGlyph(ch, kind).dc
+                        if (kind = 6) {
+                            gDC := GetRuleGlyph().dc
+                        } else {
+                            gDC := swIdx ? SwatchGlyph(swIdx, pc, pr).dc
+                                 : inBd ? BackdropGlyph().dc
+                                 : (dialogueCell && IsDialogueCellSelected(pr, pc)) ? GetSelectedTextGlyph(ch).dc
+                                 : GetTextGlyph(ch, kind).dc
+                        }
                     }
 
                     else {
@@ -1602,7 +2071,11 @@ RenderBlob() {
 
                         dirLight := nx * LightX + ny * LightY + nz * LightZ
                         rimLight := ((1.0 - nz) ** 2.8) * RimStrength
-                        shade := dirLight + rimLight
+                        flicker := LightFlicker(A_TickCount)
+                        grain := CellNoise(c, r, Floor(A_TickCount / 85))
+                        shade := dirLight + rimLight + BackRim(nx, ny, nz) + GlintBoost(nx, ny, dirLight)
+                            + flicker * LightFlickerStrength
+                            + (grain - 0.5) * LightNoiseStrength
 
                         gIdx := (shade >= 0.68) ? 1
                               : (shade >= 0.40) ? 2
@@ -1661,14 +2134,99 @@ GetTextGlyph(ch, kind) {
     )
 
     TextGlyphs[key] := g
+    return g
+}
 
+; A continuous horizontal rule made from pixels, not font characters.
+; Adjacent cells overlap slightly, so the line has no hyphen-like gaps.
+GetRuleGlyph() {
+    global RuleGlyphs, TextKindCols, CellW, CellH, hDC, PanelBg
+
+    lineCol := TextKindCols[3]
+    cacheKey := lineCol "|" PanelBg
+    if (RuleGlyphs.Has(cacheKey))
+        return RuleGlyphs[cacheKey]
+
+    gDC := DllCall("CreateCompatibleDC", "Ptr", hDC, "Ptr")
+    gBI := CreateDIBHeader(CellW, CellH)
+    gBits := 0
+    gBM := DllCall("CreateDIBSection", "Ptr", gDC, "Ptr", gBI, "UInt", 0,
+        "Ptr*", &gBits, "Ptr", 0, "UInt", 0, "Ptr")
+    oldBM := DllCall("SelectObject", "Ptr", gDC, "Ptr", gBM, "Ptr")
+
+    ; Fill the entire cell with opaque panel colour before drawing the rule.
+    ; COLORREF (0x00BBGGRR) -> opaque DIB pixel (0xAARRGGBB).
+    bgPx := 0xFF000000 | ((PanelBg & 0xFF) << 16) | (PanelBg & 0xFF00) | ((PanelBg >> 16) & 0xFF)
+    linePx := 0xFF000000 | ((lineCol & 0xFF) << 16) | (lineCol & 0xFF00) | ((lineCol >> 16) & 0xFF)
+
+    Loop CellH {
+        y := A_Index - 1
+        Loop CellW
+            NumPut("UInt", bgPx, gBits, (y * CellW + A_Index - 1) * 4)
+    }
+
+    ; A subtle one-pixel rule over the opaque background.
+    lineY := Floor(CellH / 2)
+    Loop CellW
+        NumPut("UInt", linePx, gBits, (lineY * CellW + A_Index - 1) * 4)
+
+    glyph := {dc: gDC, bm: gBM, oldBM: oldBM, oldFn: 0}
+    RuleGlyphs[cacheKey] := glyph
+    return glyph
+}
+
+IsDialogueCellSelected(pr, pc) {
+    global SelectionActive, SelectionAnchorLine, SelectionAnchorCol
+    global SelectionEndLine, SelectionEndCol
+    global HistLines, PanelRows, PanelPad, ScrollOff
+
+    if (!SelectionActive)
+        return false
+
+    nr := PanelRows - PanelPad
+    historyRows := nr - 12
+    total := HistLines.Length
+    startIdx := Max(0, total - historyRows - ScrollOff)
+    lineNo := startIdx + pr - 3
+    charNo := pc - 3
+
+    aLine := SelectionAnchorLine, aCol := SelectionAnchorCol
+    bLine := SelectionEndLine, bCol := SelectionEndCol
+    if ((aLine - 1) * 100000 + aCol > (bLine - 1) * 100000 + bCol) {
+        t := aLine, aLine := bLine, bLine := t
+        t := aCol, aCol := bCol, bCol := t
+    }
+
+    return (lineNo > aLine || (lineNo = aLine && charNo >= aCol))
+        && (lineNo < bLine || (lineNo = bLine && charNo <= bCol))
+}
+
+GetSelectedTextGlyph(ch) {
+    global SelectedTextGlyphs, hPanelFont, CellW, CellH
+
+    if (SelectedTextGlyphs.Has(ch))
+        return SelectedTextGlyphs[ch]
+
+    g := CreateGlyphBitmap(
+        ch,
+        0x00FFFFFF,
+        255,
+        hPanelFont,
+        CellW,
+        CellH,
+        0x00604020,
+        255
+    )
+    SelectedTextGlyphs[ch] := g
     return g
 }
 
 BuildPanelRows() {
 
-    global PanelRows, PanelCols, HistLines, ScrollOff
-    global TypedText, Thinking
+    global PanelRows, PanelPad, PanelCols, HistLines, ScrollOff
+    global TypedText, Thinking, ClearConfirm
+
+    nr := PanelRows - PanelPad   ; rows the layout is anchored to (extra pad stays blank)
 
     tc := PanelCols - 6          ; text columns (panel cols 4 .. PanelCols-3)
 
@@ -1677,10 +2235,19 @@ BuildPanelRows() {
     Loop PanelRows
         rows.Push([3, ""])
 
-    rows[2] := [4, "[ OBSERVER // DIALOGUE ]" (Thinking ? "  ..." : "")]
-    rows[3] := [3, RepeatText("-", tc)]
+    titleText := (ClearConfirm)
+        ? "CLEAR CHAT?"
+        : ((tc >= 32) ? "[ OBSERVER // DIALOGUE ]" : (tc >= 16 ? "[ OBSERVER ]" : "OBS"))
+    if (Thinking && !ClearConfirm)
+        titleText .= "  ..."
 
-    hr := PanelRows - 8
+    headerControls := ClearConfirm ? "[YES] [NO]" : ((tc >= 20) ? "[CLEAR]" : "CLR")
+    clearGap := Max(1, tc - StrLen(titleText) - StrLen(headerControls))
+    headerText := titleText RepeatText(" ", clearGap) headerControls
+    rows[2] := [4, headerText]
+    rows[3] := [6, ""]
+
+    hr := nr - 12
     total := HistLines.Length
     startIdx := Max(0, total - hr - ScrollOff)
 
@@ -1692,7 +2259,7 @@ BuildPanelRows() {
             rows[3 + A_Index] := HistLines[idx]
     }
 
-    rows[PanelRows - 4] := [3, RepeatText("-", tc)]
+    rows[nr - 8] := [6, ""]
 
     shown := TypedText
 
@@ -1701,15 +2268,17 @@ BuildPanelRows() {
 
     cursor := (Mod(A_TickCount // 500, 2) = 0) ? "█" : " "
 
-    rows[PanelRows - 3] := [5, "> " shown cursor]
+    rows[nr - 7] := [5, "> " shown cursor]
 
     return rows
 }
 
 SanitizeText(s) {
 
-    s := StrReplace(s, "`r", " ")
-    s := StrReplace(s, "`n", " ")
+    ; Preserve real paragraph breaks from the Python backend.
+    ; Normalize Windows and legacy line endings to a single LF.
+    s := StrReplace(s, "`r`n", "`n")
+    s := StrReplace(s, "`r", "`n")
     s := StrReplace(s, "`t", " ")
 
     s := StrReplace(s, "“", '"')
@@ -1727,40 +2296,57 @@ WrapDialogueText(text, width) {
 
     width := Max(8, width)
 
-    words := StrSplit(text, " ")
     lines := []
-    currentLine := ""
+    paragraphs := StrSplit(text, "`n")
 
-    for word in words {
+    ; Keep intentional blank lines, but wrap each paragraph to the
+    ; current dialogue-panel width. No fixed character width is assumed.
+    for paragraph in paragraphs {
 
-        if (word = "")
+        paragraph := Trim(paragraph, " `t")
+
+        if (paragraph = "") {
+            lines.Push("")
             continue
+        }
 
-        while (StrLen(word) > width) {          ; break overlong words
+        words := StrSplit(paragraph, " ")
+        currentLine := ""
 
-            if (currentLine != "") {
-                lines.Push(currentLine)
-                currentLine := ""
+        for word in words {
+
+            if (word = "")
+                continue
+
+            while (StrLen(word) > width) {
+
+                if (currentLine != "") {
+                    lines.Push(currentLine)
+                    currentLine := ""
+                }
+
+                lines.Push(SubStr(word, 1, width))
+                word := SubStr(word, width + 1)
             }
 
-            lines.Push(SubStr(word, 1, width))
-            word := SubStr(word, width + 1)
+            if (word = "")
+                continue
+
+            if (currentLine = "")
+                currentLine := word
+
+            else if (StrLen(currentLine) + 1 + StrLen(word) <= width)
+                currentLine .= " " word
+
+            else {
+                lines.Push(currentLine)
+                currentLine := word
+            }
         }
 
-        if (currentLine = "")
-            currentLine := word
-
-        else if (StrLen(currentLine) + 1 + StrLen(word) <= width)
-            currentLine .= " " word
-
-        else {
+        if (currentLine != "")
             lines.Push(currentLine)
-            currentLine := word
-        }
     }
-
-    if (currentLine != "")
-        lines.Push(currentLine)
 
     if (lines.Length = 0)
         lines.Push("")
@@ -1783,7 +2369,6 @@ RebuildHistLines() {
     global Msgs, HistLines, PanelCols
 
     tc := PanelCols - 6
-
     HistLines := []
 
     for msg in Msgs {
@@ -1798,29 +2383,76 @@ RebuildHistLines() {
             kind := 1
         }
 
-        wrapped := WrapDialogueText(msg.text, tc - StrLen(prefix))
+        ; Tokens are interpreted only for the startup briefing message.
+        ; All ordinary conversation is rendered literally as plain text.
+        if (msg.HasOwnProp("briefingFormat") && msg.briefingFormat) {
+            paragraphs := StrSplit(msg.text, "`n")
 
-        for i, ln in wrapped
-            HistLines.Push([kind, (i = 1 ? prefix : pad) ln])
+            for i, paragraph in paragraphs {
+                line := Trim(paragraph, " `t")
+
+                if (line = "[[OBSERVER_BRIEFING_RULE_V1]]") {
+                    HistLines.Push([6, ""])
+                    continue
+                }
+
+                wrapped := WrapDialogueText(paragraph, tc - StrLen(prefix))
+                for j, ln in wrapped
+                    HistLines.Push([kind, (i = 1 && j = 1 ? prefix : pad) ln])
+            }
+        } else {
+            wrapped := WrapDialogueText(msg.text, tc - StrLen(prefix))
+            for i, ln in wrapped
+                HistLines.Push([kind, (i = 1 ? prefix : pad) ln])
+        }
 
         HistLines.Push([3, ""])
     }
 }
 
 
-; ==============================================================================
 ; MESSAGES
 ; ==============================================================================
 
-AppendDialogueMessage(role, message) {
+AppendDialogueMessage(role, message, briefingFormat := false) {
 
-    global Msgs, ScrollOff, PanelDirty
+    global Msgs, ScrollOff, PanelDirty, SelectionActive, SelectionDragging, SelectionPending
+    global PanelRows, PanelPad
+    SelectionActive := false
+    SelectionDragging := false
+    SelectionPending := false
 
-    Msgs.Push({role: role, text: SanitizeText(message)})
+    Msgs.Push({role: role, text: SanitizeText(message), briefingFormat: briefingFormat})
 
     RebuildHistLines()
 
+    if (briefingFormat)
+        ScrollOff := Max(0, HistLines.Length - (PanelRows - PanelPad - 12))
+    else
+        ScrollOff := 0
+
+    PanelDirty := true
+}
+
+ClearDialogueChat(confirm := false) {
+    global Msgs, HistLines, ScrollOff, PanelDirty
+    global SelectionActive, SelectionDragging, SelectionPending, ClearConfirm
+
+    ; First click switches the header into an inline [YES] [NO] prompt.
+    ; Only an explicit click on [YES] clears the messages.
+    if (!confirm) {
+        ClearConfirm := true
+        PanelDirty := true
+        return
+    }
+
+    ClearConfirm := false
+    Msgs := []
+    HistLines := []
     ScrollOff := 0
+    SelectionActive := false
+    SelectionDragging := false
+    SelectionPending := false
     PanelDirty := true
 }
 
@@ -1842,18 +2474,18 @@ SendDialogue(*) {
     if (PanelOn)
         RenderBlob()               ; show "..." immediately
 
-    reply := AskCreature(userText)
-
-    Thinking := false
-
-    AppendDialogueMessage("observer", reply)
+    if !StartCreatureRequest(userText, "chat") {
+        Thinking := false
+        if (PanelOn)
+            RenderBlob()
+    }
 }
 
-ShowSpeechBubble(replyText) {
+ShowSpeechBubble(replyText, briefingFormat := false) {
 
     global PanelOn
 
-    AppendDialogueMessage("observer", replyText)
+    AppendDialogueMessage("observer", replyText, briefingFormat)
 
     if (!PanelOn)
         StartSpeechOpen()
@@ -1864,51 +2496,18 @@ StartTyping() {
 }
 
 ; ==============================================================================
-; CLOCK GUI INITIALIZATION
-; ==============================================================================
-
-ClockGui := Gui("+AlwaysOnTop -Caption +ToolWindow")
-ClockGui.BackColor := "101010"
-
-ClockGui.SetFont("s18 c00FF00", "Consolas")
-
-ClockText := ClockGui.AddText(
-    "x5 y5 w134 h35 Center",
-    ""
-)
-
-ClockGui.Hide()
-; ==============================================================================
-; CLOCK DISPLAY
+; CLOCK (drawn by the creature itself, in his font and palette - see DrawClockCard)
 ; ==============================================================================
 
 ShowClock() {
 
-    global ClockGui, ClockText
-    global CenterX, CenterY, FlightState
+    global Beh, FlightState
 
     if (FlightState != 0)
         return
 
-    currentTime := FormatTime(, "HH:mm:ss")
-
-    ClockText.Text := currentTime
-
-    ClockGui.Show(
-        "NA x" Round(CenterX - 72)
-        " y" Round(CenterY + 75)
-        " w144 h45"
-    )
-
-    SetTimer(HideClock, -3500)
-}
-
-
-HideClock() {
-
-    global ClockGui
-
-    ClockGui.Hide()
+    Beh.clockStart := A_TickCount
+    Beh.clockUntil := Beh.clockStart + 3500
 }
 
 
@@ -1958,9 +2557,9 @@ MinimizeCreature() {
     global CenterX, CenterY
     global SavedX, SavedY
     global IsGrabbed
-    global ClockGui
+    global Beh
 
-    ClockGui.Hide()
+    Beh.clockUntil := 0
 
     if (FlightState != 0)
         return
@@ -2111,8 +2710,10 @@ RenderCreature() {
 
     global LightX, LightY, LightZ
     global RimStrength
+    global LightFlickerStrength, LightNoiseStrength
+    global BackRimStrength, GlintOn, LightGlintPos, EyeGlintOn, EyeGlintGlyph
 
-    global Glyphs
+    global Glyphs, BackgroundGlyph
     global EyeWhiteGlyph, PupilGlyph
     global LimbGlyphs
 
@@ -2182,6 +2783,10 @@ RenderCreature() {
         "UPtr", MaxBufW * MaxBufH * 4
     )
 
+    ; Lightning goes in first, so the umbrella, limbs and body are drawn over it
+    if (A_TickCount < Beh.lightningUntil)
+        DrawLightningBolt(winX, winY, winW, winH)
+
     DrawUmbrella(winX, winY, winW, winH)
 
     ; ======================================================================
@@ -2234,6 +2839,8 @@ RenderCreature() {
 
     eyeNormal := (Beh.eyeOpen >= 0.999 && Abs(Beh.eyeR - 22.0) < 0.01)
     eyeIsLine := (Beh.eyeOpen < 0.14)
+
+    UpdateCursorLight(CenterX, CenterY)
 
     mouseAngle := ATan2(my - CenterY, mx - CenterX)
     pupilX := CenterX + Cos(mouseAngle) * Beh.pupilOff
@@ -2340,13 +2947,19 @@ RenderCreature() {
                     rimLight :=
                         ((1.0 - nz) ** 2.8) * RimStrength
 
-                    shade := dirLight + rimLight
+                    flicker := LightFlicker(A_TickCount)
+                    grain := CellNoise(c, r, Floor(A_TickCount / 85))
+                    shade := dirLight + rimLight + BackRim(nx, ny, nz) + GlintBoost(nx, ny, dirLight)
+                        + flicker * LightFlickerStrength
+                        + (grain - 0.5) * LightNoiseStrength
 
                     gIdx := (shade >= 0.68) ? 1
                           : (shade >= 0.40) ? 2
                           : (shade >= 0.14) ? 3
                           : (shade >= -0.10) ? 4
                           : 5
+
+                    drawGlyph := Glyphs[gIdx]
 
                     DllCall(
                         "BitBlt",
@@ -2355,7 +2968,7 @@ RenderCreature() {
                         "Int", localY,
                         "Int", CellW,
                         "Int", CellH,
-                        "Ptr", Glyphs[gIdx].dc,
+                        "Ptr", drawGlyph.dc,
                         "Int", 0,
                         "Int", 0,
                         "UInt", 0x00CC0020
@@ -2369,6 +2982,16 @@ RenderCreature() {
         r++
     }
 
+
+    ; ---- eye catch-light: a tiny white glint on the side of the pupil facing the cursor ----
+    if (EyeGlintOn && eyeNormal && Beh.pupilR >= 5.0) {
+        gx := pupilX + LightX * Beh.pupilR * 0.5 - 2
+        gy := pupilY + LightY * Beh.pupilR * 0.5 - 2
+        gLX := Round(gx) - winX
+        gLY := Round(gy) - winY
+        if (gLX >= 0 && gLX <= winW - 4 && gLY >= 0 && gLY <= winH - 4 && !InClip(gx + 2, gy + 2))
+            DllCall("BitBlt", "Ptr", FrameDC, "Int", gLX, "Int", gLY, "Int", 4, "Int", 4, "Ptr", EyeGlintGlyph.dc, "Int", 0, "Int", 0, "UInt", 0x00CC0020)
+    }
 
     DrawProps(winX, winY, winW, winH)
 
@@ -2435,7 +3058,7 @@ ApplyPalette(idx, save := true) {
 ; Rebuilds every bitmap whose colours come from the palette (creature body,
 ; limbs, minimised sidebar). Safe to call repeatedly: old bitmaps are freed.
 BuildPaletteGlyphs() {
-    global Palettes, PalIdx, Glyphs, LimbGlyphs, SidebarGlyphs
+    global Palettes, PalIdx, Glyphs, LimbGlyphs, SidebarGlyphs, BackgroundGlyph
     global hCreatureFont, CellW, CellH
 
     P := Palettes[PalIdx]
@@ -2449,9 +3072,16 @@ BuildPaletteGlyphs() {
     for g in SidebarGlyphs
         DeleteGlyph(g)
 
+    if IsSet(BackgroundGlyph)
+        DeleteGlyph(BackgroundGlyph)
+
     Glyphs := []
     LimbGlyphs := []
     SidebarGlyphs := []
+
+    ; Opaque palette background used where dark creature glyphs are omitted.
+    ; This keeps the silhouette area filled without drawing any character.
+    BackgroundGlyph := CreateGlyphBitmap(" ", P.bg, 255, hCreatureFont, CellW, CellH, P.bg, 255)
 
     chars := ["O", "0", "@", ":", "·"]
 
@@ -2507,6 +3137,20 @@ ApplyPaletteTables() {
         DeleteGlyph(g)
 
     PropGlyphs.Clear()
+
+    ; build the bolt's glyphs now, not mid-strike
+    for ch in ["\", "/", "|", "*", "."]
+        for kind in [10, 11]
+            PropGlyph(ch, kind)
+
+    ; headphones and music notes
+    for ch in ["-", "/", "\", "|", "#"]
+        for kind in [12, 13]
+            PropGlyph(ch, kind)
+
+    for ch in ["~", "*"]
+        for kind in [6, 7]
+            PropGlyph(ch, kind)
 }
 
 
@@ -2665,6 +3309,9 @@ CleanupGDI(*) {
     for key, g in TextGlyphs
         DeleteGlyph(g)
 
+    for key, g in SelectedTextGlyphs
+        DeleteGlyph(g)
+
     for key, g in PropGlyphs
         DeleteGlyph(g)
 
@@ -2715,6 +3362,9 @@ CleanupGDI(*) {
 
     for glyph in Glyphs
         DeleteGlyph(glyph)
+
+    if IsSet(BackgroundGlyph)
+        DeleteGlyph(BackgroundGlyph)
 
     DeleteGlyph(EyeWhiteGlyph)
     DeleteGlyph(PupilGlyph)
@@ -2781,6 +3431,74 @@ DeleteGlyph(glyph) {
 ; ==============================================================================
 ; MATH HELPERS
 ; ==============================================================================
+
+; Points the light at the cursor. Called once per frame before shading.
+; Far cursor = light skims in from that side; cursor over him = lit from the front.
+UpdateCursorLight(cx, cy) {
+    global mx, my, LightX, LightY, LightZ
+    global LightFollowCursor, LightInPlane, LightNearDist, LightEase
+    global LightSX, LightSY
+
+    global GlintOn, GlintEveryMs, GlintDurMs, LightGlintPos
+
+    t := Mod(A_TickCount, GlintEveryMs)
+    LightGlintPos := (GlintOn && t < GlintDurMs) ? -1.15 + 2.3 * (t / GlintDurMs) : -9.0
+
+    if (!LightFollowCursor)
+        return
+
+    dx := mx - cx
+    dy := my - cy
+    d := Sqrt(dx * dx + dy * dy)
+
+    tx := 0.0
+    ty := 0.0
+    if (d >= 1.0) {
+        k := LightInPlane * Min(1.0, d / LightNearDist)
+        tx := dx / d * k
+        ty := dy / d * k
+    }
+
+    LightSX += (tx - LightSX) * LightEase
+    LightSY += (ty - LightSY) * LightEase
+
+    LightX := LightSX
+    LightY := LightSY
+    LightZ := Sqrt(Max(0.0, 1.0 - LightSX * LightSX - LightSY * LightSY))
+}
+
+; Faint back-light on the edge facing away from the light, so the dark side keeps
+; a readable outline instead of dissolving into the darkest glyph.
+BackRim(nx, ny, nz) {
+    global LightX, LightY, BackRimStrength
+    away := -(nx * LightX + ny * LightY)
+    if (away <= 0.0)
+        return 0.0
+    return away * ((1.0 - nz) ** 3) * BackRimStrength
+}
+
+; A narrow diagonal band of extra brightness that sweeps over the lit side now and then.
+GlintBoost(nx, ny, dirLight) {
+    global LightGlintPos, GlintStrength
+    if (LightGlintPos < -1.5 || dirLight <= 0.0)
+        return 0.0
+    d := Abs((nx - ny) * 0.7071 - LightGlintPos)
+    if (d >= 0.16)
+        return 0.0
+    return (1.0 - d / 0.16) * dirLight * GlintStrength
+}
+
+; Smooth, deterministic pseudo-noise for per-cell lighting variation.
+CellNoise(x, y, t) {
+    v := Sin(x * 12.9898 + y * 78.233 + t * 0.731) * 43758.5453
+    return v - Floor(v)
+}
+
+; Slow multi-frequency flicker, bounded to roughly -1..1.
+LightFlicker(t) =>
+    Sin(t * 0.0017) * 0.48
+    + Sin(t * 0.0043 + 1.7) * 0.27
+    + Sin(t * 0.0101 + 4.2) * 0.12
 
 ATan2(y, x) =>
     DllCall(
@@ -3099,12 +3817,12 @@ GetVisibleRect(hwnd, &l, &t, &r, &b) {
 }
 
 GetShelterWindow(&l, &t, &r, &b) {
-    global Hwnd, SidebarHwnd, ClockGui, BodyRadius
+    global Hwnd, SidebarHwnd, BodyRadius
 
     try {
         target := WinExist("A")
 
-        if (!target || target = Hwnd || target = SidebarHwnd || target = ClockGui.Hwnd)
+        if (!target || target = Hwnd || target = SidebarHwnd)
             return false
 
         cls := WinGetClass("ahk_id " target)
@@ -3321,21 +4039,117 @@ PollWeather() {
             reply := Trim(whr.ResponseText)
     }
 
-    Beh.raining := RegExMatch(reply, "i)^(rain|raining|rainy|drizzle|storm|1|true)$") ? true : false
+    
+    ; Detect rain separately from thunderstorms.
+    Beh.raining := false
+    Beh.stormy := false
+    Beh.windy := false
 
+    if RegExMatch(reply, "i)\b(rain|raining|rainy|drizzle|showers)\b")
+        Beh.raining := true
+
+    if RegExMatch(reply, "i)\b(thunder|thunderstorm|lightning|storm)\b")
+        Beh.stormy := true
+
+    ; Detect strong wind.
+    windMatch := ""
+    hasWindSpeed := RegExMatch(reply, "i)wind speeds of\s+([\d.]+)", &windMatch)
+
+    if hasWindSpeed {
+        windSpeed := Number(windMatch[1])
+        if (windSpeed >= 25)
+            Beh.windy := true
+    }
+
+    if RegExMatch(reply, "i)\b(windy|breezy|gusty|gale)\b")
+        Beh.windy := true
+
+    
     SetTimer(PollWeather, -WeatherPollMs)
 }
 
 
 ; ------------------------------------------------------------------------------
-; Particles (hearts, zzz, dust, rain)
+; Reminders, timers, alarms and pomodoro. The Python backend keeps the queue;
+; this just asks for anything that has come due.
+;
+; Deliberately does NOT open the chat panel: while it is open, Enter, Esc, Ctrl+C,
+; Ctrl+V, Backspace and the arrow keys are captured system-wide, so popping it up
+; unprompted would hijack whatever the user is typing in another app. Instead the
+; text goes to a Windows notification and into the chat history for later.
 ; ------------------------------------------------------------------------------
 
-AddPart(x, y, vx, vy, g, life, txt, kind, rain := false) {
+PollDueReminders() {
+    global BackendReady, DuePollMs, DueRequest, DueRequestBusy
+    if (BackendReady && !DueRequestBusy) {
+        try {
+            whr := ComObject("WinHttp.WinHttpRequest.5.1")
+            whr.SetTimeouts(500, 500, 1500, 3000)
+            whr.Open("GET", "http://127.0.0.1:8765/due", true)
+            DueRequest := whr
+            DueRequestBusy := true
+            whr.Send()
+            SetTimer(FinishDueReminderPoll, 100)
+        } catch {
+            DueRequest := 0
+            DueRequestBusy := false
+        }
+    }
+    SetTimer(PollDueReminders, -DuePollMs)
+}
+
+FinishDueReminderPoll() {
+    global DueRequest, DueRequestBusy
+    if (!DueRequestBusy || !IsObject(DueRequest)) {
+        SetTimer(FinishDueReminderPoll, 0)
+        return
+    }
+    try {
+        if (!DueRequest.WaitForResponse(0))
+            return
+        text := (DueRequest.Status = 200) ? Trim(DueRequest.ResponseText, " `t`r`n") : ""
+        DueRequest := 0
+        DueRequestBusy := false
+        SetTimer(FinishDueReminderPoll, 0)
+        if (text != "")
+            AnnounceReminder(text)
+    } catch {
+        DueRequest := 0
+        DueRequestBusy := false
+        SetTimer(FinishDueReminderPoll, 0)
+    }
+}
+
+AnnounceReminder(text) {
+    global Beh, FlightState, ReminderAwakeUntil
+
+    ; Keep it in the chat so it can be re-read later.
+    AppendDialogueMessage("observer", text)
+
+    ; Windows notification carries the full text (the toast limit is ~250 chars).
+    TrayTip(SubStr(StrReplace(text, "`n", " | "), 1, 240), "Observer", "Iconi")
+
+    ; If he is on the desktop, wake him up and have him say so.
+    if (FlightState = 0) {
+        ReminderAwakeUntil := A_TickCount + 60000
+
+        if (Beh.mode = "sleep")
+            StartWake()
+
+        Say("ding!", 6, 6000)
+    }
+}
+
+
+; ------------------------------------------------------------------------------
+; Particles (hearts, zzz, dust, rain, lightning)
+; ------------------------------------------------------------------------------
+
+AddPart(x, y, vx, vy, g, life, txt, kind, rain := false, blockWindow := false) {
     global Parts
 
     if (Parts.Length < 90)
-        Parts.Push({x: x, y: y, vx: vx, vy: vy, g: g, life: life, txt: txt, kind: kind, rain: rain})
+        Parts.Push({x: x, y: y, vx: vx, vy: vy, g: g, life: life, txt: txt, kind: kind, rain: rain, blockWindow: blockWindow})
 }
 
 UpdateParticles() {
@@ -3360,11 +4174,17 @@ UpdateParticles() {
             AddPart(p.x, Beh.cvT, Random(-8, 8) / 10.0, -0.8, 0.12, 8, ".", 5)
         }
 
-        ; rain hits the top of the sheltering window and bounces/splashes off
+        ; Rain splashes on the top edge of the sheltering window.
         if (!dead && p.rain && Beh.shelterOn && p.y >= Beh.shelterT && p.y <= Beh.shelterT + 14 && p.x >= Beh.shelterL && p.x <= Beh.shelterR) {
             dead := true
             AddPart(p.x, Beh.shelterT - 2, Random(-12, 12) / 10.0, -Random(10, 18) / 10.0, 0.14, 10, ".", 5)
         }
+
+        ; Lightning particles are stopped by the visible window rectangle too.
+        if (!dead && p.blockWindow && Beh.shelterOn
+            && p.x >= Beh.shelterL && p.x <= Beh.shelterR
+            && p.y >= Beh.shelterT && p.y <= Beh.shelterB)
+            dead := true
 
         if (dead)
             Parts.RemoveAt(i)
@@ -3390,16 +4210,18 @@ SpawnDust() {
 ; ------------------------------------------------------------------------------
 
 StepBehaviour(mouseVx, mouseVy) {
-    global Beh, Parts, CenterX, CenterY, VelX, VelY
+    global Beh, Parts, CenterX, CenterY, VelX, VelY, Music
     global BodyRadius, CharW, CharH, mx, my, IsGrabbed, TickCount, Limbs
     global SleepIdleMs, PetSlowSpeed, PetNeedFrames, JabSpeed, JabsToAnnoy
     global BoundLeft, BoundRight, BoundTop, BoundBottom
-    global HideSeekMinMs, HideSeekMaxMs
+    global HideSeekMinMs, HideSeekMaxMs, ReminderAwakeUntil
 
     now := A_TickCount
     lDown := GetKeyState("LButton", "P")
     speed := Hypot(mouseVx, mouseVy)
     dist := Hypot(mx - CenterX, my - CenterY)
+
+    try MusicUpdate(now)
 
     Beh.msp := speed
     Beh.lastMx := mx
@@ -3419,13 +4241,21 @@ StepBehaviour(mouseVx, mouseVy) {
          : (Beh.mood = "lunch") ? 0.95
          : 1.0
 
+    ; listening to music: he settles down and drifts around much less
+    if (Music.on)
+        spT *= 0.3
+
     Beh.speed := Ease(Beh.speed, spT, 0.02)
 
-    ; ---- rain / shelter / umbrella --------------------------------------------
-    rainOn := Beh.raining || Beh.rainForce
+    ; ---- rain / thunder / wind -----------------------------------------------
+    stormOn := Beh.stormy || Beh.thunderForce
+    ; A thunderstorm includes rain for the creature's umbrella and rain effects.
+    rainOn := Beh.raining || Beh.rainForce || stormOn
+    windOn := Beh.windy || Beh.windForce
+    weatherShelter := rainOn || stormOn || windOn
     sl := 0, st := 0, sr := 0, sb := 0
 
-    if (rainOn && Beh.mode = "" && !IsGrabbed && GetShelterWindow(&sl, &st, &sr, &sb)) {
+    if (weatherShelter && Beh.mode = "" && !IsGrabbed && GetShelterWindow(&sl, &st, &sr, &sb)) {
         Beh.shelterOn := true
         Beh.shelterL := sl
         Beh.shelterT := st
@@ -3435,8 +4265,43 @@ StepBehaviour(mouseVx, mouseVy) {
         Beh.shelterOn := false
     }
 
-    ; Put the umbrella away when sheltering under a window, otherwise open it in the rain
-    wantUmb := (rainOn && !Beh.shelterOn)
+    ; In wind, shelter beside the window rather than underneath it. Choose the
+    ; nearer side and keep the target just outside the visible frame.
+    Beh.windShelterOn := false
+    if (windOn && Beh.shelterOn && Beh.mode = "" && !IsGrabbed) {
+        side := (CenterX < (sl + sr) / 2) ? -1 : 1
+        sideX := (side < 0) ? sl - BodyRadius - 10 : sr + BodyRadius + 10
+        if (sideX > BoundLeft && sideX < BoundRight) {
+            Beh.windShelterOn := true
+            Beh.windShelterSide := side
+            Beh.windShelterX := sideX
+            Beh.windShelterY := Clamp(CenterY, Max(BoundTop + BodyRadius, st + BodyRadius), Min(BoundBottom - BodyRadius, sb - BodyRadius))
+        }
+    }
+
+    ; Obvious lightning bolts strike close beside the creature during storms.
+    if (stormOn && now >= Beh.nextLightning) {
+        Beh.nextLightning := now + Random(5000, 9000)
+        Beh.lightningStart := now
+        Beh.lightningUntil := now + Random(260, 340)
+        Beh.lightningSide := (Random(0, 1) = 0) ? -1 : 1
+        Beh.lightningX := CenterX + Beh.lightningSide * (BodyRadius + Random(30, 60))
+        ; strike from high above him, down towards the ground
+        Beh.lightningY := Max(BoundTop - 60, CenterY - 130)
+        Beh.bolt := GenBolt()
+    }
+
+    ; Wind gusts push him sideways and slightly upward; sheltered creatures
+    ; are protected from most of the force.
+    if (windOn && Beh.mode = "" && !IsGrabbed && Mod(TickCount, 3) = 0) {
+        gust := Sin(TickCount * 0.075) * 0.55 + Random(-20, 20) / 100.0
+        VelX += gust * (Beh.windShelterOn ? 0.12 : 0.75)
+        VelY -= Abs(gust) * (Beh.windShelterOn ? 0.02 : 0.10)
+    }
+
+    ; Keep the umbrella closed whenever the creature is taking shelter,
+    ; including during thunderstorms.
+    wantUmb := (rainOn && !Beh.shelterOn && !Beh.windShelterOn)
     Beh.umb := Ease(Beh.umb, wantUmb ? 1.0 : 0.0, 0.08)
 
     n := Ceil((2 * BodyRadius + 36) / CharW)
@@ -3475,7 +4340,7 @@ StepBehaviour(mouseVx, mouseVy) {
     idle := A_TimeIdle
     limit := (Beh.mood = "night") ? SleepIdleMs * 0.4 : SleepIdleMs
 
-    if (Beh.mode = "" && idle >= limit && !IsGrabbed) {
+    if (Beh.mode = "" && idle >= limit && !IsGrabbed && now >= ReminderAwakeUntil) {
         SetMode("sleep")
         Beh.sleepGrace := now + 600
     }
@@ -3705,6 +4570,31 @@ StepBehaviour(mouseVx, mouseVy) {
         }
     }
 
+    ; A lightning flash briefly makes him look up/startled.
+    if (stormOn && now < Beh.lightningUntil) {
+        eT := 0.0
+        prT := 5.0
+        poT := 12.0
+    }
+
+    ; Listening to music: eyes go relaxed, headphones slide on (and off again).
+    hpT := (Music.on && mode != "sleep" && mode != "wake" && mode != "hide") ? 1.0 : 0.0
+
+    Beh.hpV += (hpT - Beh.hp) * 0.14
+    Beh.hpV *= 0.74
+    Beh.hp += Beh.hpV
+    Beh.hp := Clamp(Beh.hp, 0.0, 1.3)
+
+    if (Abs(Beh.hp - hpT) < 0.002 && Abs(Beh.hpV) < 0.002) {
+        Beh.hp := hpT
+        Beh.hpV := 0.0
+    }
+
+    if (mode = "" && Music.on && Beh.hp > 0.6) {
+        eT := 0.0       ; eyes shut, enjoying the music while he bobs
+        aT := 0.5       ; slightly arched = content
+    }
+
     ; ---- ease the face, then spring the body ----------------------------------------------------
     Beh.eyeOpen  := Ease(Beh.eyeOpen, eT, 0.25)
     Beh.arc      := Ease(Beh.arc, aT, 0.20)
@@ -3747,6 +4637,12 @@ StepBehaviour(mouseVx, mouseVy) {
         Beh.bubble := ""
 
     Beh.pad := (Parts.Length > 0 || Beh.umb > 0.02 || Beh.bubble != "") ? 110 : 0
+    if (now < Beh.lightningUntil)
+        Beh.pad := 130
+    if (now < Beh.clockUntil)
+        Beh.pad := Max(Beh.pad, 110)
+    if (Beh.hp > 0.02 && Abs(Beh.hp - 1.0) > 0.02)
+        Beh.pad := Max(Beh.pad, 130)
 
     Beh.prevL := lDown
 }
@@ -3825,7 +4721,11 @@ PropGlyph(ch, kind) {
     if (PropGlyphs.Has(key))
         return PropGlyphs[key]
 
-    g := CreatePropGlyph(ch, PropCols[kind], hCreatureFont, CellW, CellH)
+    if (kind = 13) {
+        ; headphone cups: opaque, with a solid backing behind the "#" so the body never shows through
+        g := CreateGlyphBitmap(ch, 0x00333333, 255, hCreatureFont, CellW, CellH, PropCols[13], 255)
+    } else
+        g := CreatePropGlyph(ch, PropCols[kind], hCreatureFont, CellW, CellH)
     PropGlyphs[key] := g
 
     return g
@@ -3979,13 +4879,652 @@ DrawUmbrella(winX, winY, winW, winH) {
     }
 }
 
+; One random, connected, gently jagged bolt (plus a fork or two) as cell offsets.
+GenBolt() {
+    rows := 22
+    main := []
+    off := 0
+    dir := (Random(0, 1) = 0) ? -1 : 1
+
+    Loop rows {
+        main.Push(off)
+
+        if (Random(1, 100) <= 25)
+            dir := -dir
+
+        step := (Random(1, 100) <= 55) ? dir : 0
+
+        if (Abs(off) >= 2)
+            step := (off > 0) ? -1 : 1
+
+        off += step
+    }
+
+    forks := []
+    row := Random(4, 7)
+
+    while (row < rows - 6) {
+        o := main[row]
+        fo := [o]
+        fdir := (Random(0, 1) = 0) ? -1 : 1
+
+        Loop Random(2, 4) {
+            o += (Random(1, 100) <= 75) ? fdir : 0
+            fo.Push(o)
+        }
+
+        forks.Push({row: row, o: fo})
+        row += Random(8, 11)
+    }
+
+    return {main: main, forks: forks}
+}
+
+BoltGlyph(dx) => (dx > 0) ? "\" : (dx < 0) ? "/" : "|"
+
+; Light-weight cell: one core blit, plus two glow blits only when asked.
+DrawBoltCell(g, x, y, glow, winX, winY, winW, winH) {
+    if (glow) {
+        DrawStr(g, x - 2, y, 11, winX, winY, winW, winH)
+        DrawStr(g, x + 2, y, 11, winX, winY, winW, winH)
+    }
+    DrawStr(g, x, y, 10, winX, winY, winW, winH)
+}
+
+DrawLightningBolt(winX, winY, winW, winH) {
+    global Beh, CharW, CharH, BoundBottom
+
+    bolt := Beh.bolt
+    if (!IsObject(bolt))
+        return
+
+    dur := Max(1, Beh.lightningUntil - Beh.lightningStart)
+    ph := (A_TickCount - Beh.lightningStart) / dur
+
+    x := Beh.lightningX
+    y := Beh.lightningY
+
+    bottomY := Beh.shelterOn ? Beh.shelterT : BoundBottom
+    if (bottomY <= y)
+        return
+
+    main := bolt.main
+    rows := main.Length
+    lastRow := Min(rows, Ceil((bottomY - y) / CharH))
+
+    ; Animation:
+    ;   0.00-0.28  bolt shoots down from the sky
+    ;   0.28-0.40  full bolt
+    ;   0.40-0.48  quick dark flicker
+    ;   0.48-0.72  re-strike, full bolt
+    ;   0.72-1.00  glow dies and the bolt fades away from the top down
+    headRow := lastRow
+    tailRow := 1
+    glow := true
+
+    if (ph < 0.28)
+        headRow := Max(1, Ceil(lastRow * (ph / 0.28)))
+    else if (ph >= 0.40 && ph < 0.48)
+        return
+    else if (ph >= 0.72) {
+        glow := false
+        tailRow := 1 + Floor(lastRow * ((ph - 0.72) / 0.28))
+    }
+
+    ; only draw rows that fall inside the render window
+    row := Max(tailRow, Floor((winY - y) / CharH), 1)
+
+    while (row <= headRow) {
+        sy := y + (row - 1) * CharH
+        if (sy > winY + winH)
+            break
+
+        dx := (row < rows) ? main[row + 1] - main[row] : 0
+        DrawBoltCell(BoltGlyph(dx), x + main[row] * CharW, sy, glow, winX, winY, winW, winH)
+        row += 1
+    }
+
+    ; forks (core only), appear once the bolt has passed their start row
+    for f in bolt.forks {
+        if (f.row > headRow || f.row < tailRow)
+            continue
+
+        fo := f.o
+        j := 1
+        while (j < fo.Length) {
+            fr := f.row + j
+            if (fr > headRow)
+                break
+
+            sy := y + (fr - 1) * CharH
+            if (sy >= winY && sy <= winY + winH)
+                DrawStr(BoltGlyph(fo[j + 1] - fo[j]), x + fo[j + 1] * CharW, sy, 10, winX, winY, winW, winH)
+            j += 1
+        }
+    }
+
+    ; tiny impact spark once it has reached the ground / window top
+    if (lastRow < rows && headRow = lastRow && ph < 0.72) {
+        ix := x + main[lastRow] * CharW
+        iy := y + lastRow * CharH
+        DrawStr("*", ix - CharW, iy - 2, 10, winX, winY, winW, winH)
+        DrawStr("*", ix + CharW, iy - 2, 10, winX, winY, winW, winH)
+    }
+}
+
+; ==============================================================================
+; MUSIC LISTENING  (headphones + head bob)
+;
+; How "is he listening to music" is decided, for ANY app or website:
+;   1. Windows Core Audio: the default output device has a level meter. If it is
+;      moving, something is making sound.
+;   2. Core Audio also lists every app that has an active audio session. We turn
+;      the session's process id into an exe name (spotify.exe, chrome.exe ...).
+;   3. Known music apps count as music straight away. For browsers we look at the
+;      window titles (Spotify, YouTube Music, SoundCloud, "Artist - Song (Official
+;      Audio)" on YouTube ...). Set MusicBrowserAnyAudio := true to skip this check.
+; The beat is guessed from jumps in the same level meter; if none is found he
+; keeps a steady bob at the last known tempo.
+; ==============================================================================
+
+GuidBuf(str) {
+    b := Buffer(16, 0)
+    DllCall("ole32\CLSIDFromString", "WStr", str, "Ptr", b)
+    return b
+}
+
+MusicInitAudio() {
+
+    global Music
+
+    Music.meter := 0
+    Music.mgr := 0
+
+    try {
+        enumr := ComObject("{BCDE0395-E52F-467C-8E3D-C4579291692E}", "{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+
+        dp := 0
+        ComCall(4, enumr, "UInt", 0, "UInt", 1, "Ptr*", &dp)      ; eRender, eMultimedia
+        dev := ComValue(13, dp)
+
+        mp := 0
+        ComCall(3, dev, "Ptr", GuidBuf("{C02216F6-8C67-4B5B-9D00-D008E73E0064}"), "UInt", 23, "Ptr", 0, "Ptr*", &mp)
+        Music.meter := ComValue(13, mp)
+
+        gp := 0
+        ComCall(3, dev, "Ptr", GuidBuf("{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}"), "UInt", 23, "Ptr", 0, "Ptr*", &gp)
+        Music.mgr := ComValue(13, gp)
+    }
+}
+
+MusicPeak() {
+
+    global Music
+
+    if (!IsObject(Music.meter))
+        return 0.0
+
+    try {
+        pk := 0.0
+        ComCall(3, Music.meter, "Float*", &pk)
+        return pk
+    } catch {
+        Music.meter := 0
+        Music.mgr := 0
+        Music.nextInit := 0       ; device probably changed: reconnect next frame
+    }
+
+    return 0.0
+}
+
+; Asks the Python backend whether a YouTube tab is in YouTube's "Music" category.
+; Returns "music", "other" or "unknown" (not looked up yet, no API key, backend down).
+; The backend answers instantly and looks the video up in the background.
+YtMusicCategory(title) {
+
+    global BackendReady, YtMusicCache, YtMusicNextTry
+
+    t := RegExReplace(title, "^\(\d+\)\s*")
+    t := RegExReplace(t, "i)\s+-\s+YouTube\b.*$")
+
+    if (t = "")
+        return "unknown"
+
+    if (YtMusicCache.Has(t))
+        return YtMusicCache[t]
+
+    if (!BackendReady || A_TickCount < YtMusicNextTry)
+        return "unknown"
+
+    YtMusicNextTry := A_TickCount + 3000
+
+    reply := ""
+
+    try {
+        whr := ComObject("WinHttp.WinHttpRequest.5.1")
+        whr.SetTimeouts(300, 300, 800, 800)
+        whr.Open("POST", "http://127.0.0.1:8765", false)
+        whr.SetRequestHeader("Content-Type", "text/plain; charset=utf-8")
+        whr.Send("__YTMUSIC__:" title)
+
+        if (whr.Status = 200)
+            reply := StrLower(Trim(whr.ResponseText))
+    }
+
+    if (reply = "music" || reply = "other") {
+        YtMusicCache[t] := reply
+        return reply
+    }
+
+    return "unknown"
+}
+
+; Asks the Python backend which Windows media session (Spotify, Apple Music, Tidal,
+; YouTube Music in a browser ...) is playing, and whether it says it is music or video.
+; Returns a Map(kind, app, title, artist), or "" when nothing is playing / the backend
+; has no media-session support (pip install winsdk). Throttled; answered from a cache.
+MediaSessionInfo() {
+
+    global BackendReady, MediaNextTry, MediaLast
+
+    if (A_TickCount < MediaNextTry)
+        return MediaLast
+
+    MediaNextTry := A_TickCount + 1200
+    MediaLast := ""
+
+    if (!BackendReady)
+        return ""
+
+    reply := ""
+
+    try {
+        whr := ComObject("WinHttp.WinHttpRequest.5.1")
+        whr.SetTimeouts(300, 300, 800, 800)
+        whr.Open("POST", "http://127.0.0.1:8765", false)
+        whr.SetRequestHeader("Content-Type", "text/plain; charset=utf-8")
+        whr.Send("__MEDIA__")
+
+        if (whr.Status = 200)
+            reply := whr.ResponseText
+    }
+
+    parts := StrSplit(reply, "`t")
+
+    if (parts.Length >= 3 && parts[1] = "playing")
+        MediaLast := Map("kind", parts[2], "app", parts[3]
+            , "title", (parts.Length >= 4 ? parts[4] : ""), "artist", (parts.Length >= 5 ? parts[5] : ""))
+
+    return MediaLast
+}
+
+MusicBrowserTitleIsMusic(exe) {
+
+    ; Only the ACTIVE tab's title is visible, so music in a background tab can't be
+    ; read. Rule: browser audio counts as music unless a visible title says it is
+    ; something else (a non-music YouTube video, Netflix, Twitch, a call ...).
+    nonMusicTitle := "i)tutorial|how to|gameplay|walkthrough|let'?s play|review|reaction|podcast|interview|news|trailer|vlog|lecture|course|explained|documentary|unboxing|highlights|speedrun|stream|episode|season|\bvs\.?\b|\bnba\b|\bnfl\b|\bfifa\b|minecraft|fortnite|gta"
+    nonMusicSite := "i)netflix|twitch|prime video|disney\+|hulu|max\.com|crunchyroll|\bzoom\b|google meet|microsoft teams|\bmeet\b|vimeo|dailymotion|kick\.com"
+
+    blocked := false
+
+    for hwnd in WinGetList("ahk_exe " exe) {
+
+        t := WinGetTitle(hwnd)
+
+        if (t = "")
+            continue
+
+        if (RegExMatch(t, "i)spotify|youtube music|soundcloud|deezer|tidal|bandcamp|apple music|pandora|amazon music|mixcloud|audiomack|last\.fm|qobuz|napster|jiosaavn|gaana|anghami"))
+            return true
+
+        if (RegExMatch(t, "i) - YouTube\b")) {
+
+            ; YouTube's own category is the reliable answer when the backend has it
+            cat := YtMusicCategory(t)
+
+            if (cat = "music")
+                return true
+
+            if (cat = "other") {
+                blocked := true
+                continue
+            }
+
+            ; not known (yet): fall back to guessing from the title
+            if (!RegExMatch(t, nonMusicTitle))
+                return true
+
+            blocked := true
+        }
+        else if (RegExMatch(t, nonMusicSite))
+            blocked := true
+    }
+
+    return !blocked
+}
+
+; True when an app that currently has an active audio session looks like music.
+MusicScanLooksLikeMusic() {
+
+    global Music, MusicBrowserAnyAudio
+
+    musicApps := "|spotify.exe|applemusic.exe|itunes.exe|tidal.exe|deezer.exe|amazon music.exe|foobar2000.exe|musicbee.exe|aimp.exe|winamp.exe|wmplayer.exe|music.ui.exe|microsoft.media.player.exe|youtube music.exe|plexamp.exe|amazonmusic.exe|ytmdesktop.exe|youtube music desktop app.exe|pulsar.exe|strawberry.exe|clementine.exe|audacious.exe|mediamonkey.exe|cloudmusic.exe|qqmusic.exe|yandexmusic.exe|"
+    browsers := "|chrome.exe|msedge.exe|firefox.exe|brave.exe|opera.exe|vivaldi.exe|arc.exe|"
+
+    ; Windows media sessions: any player that reports "music" (Spotify, Apple Music, Tidal,
+    ; YouTube Music, an unlisted app ...) counts, whether or not its exe is in the list below.
+    sm := MediaSessionInfo()
+    if (IsObject(sm) && sm["kind"] = "music")
+        return true
+
+    if (!IsObject(Music.mgr))
+        return false
+
+    names := Map()
+
+    try {
+        ep := 0
+        ComCall(5, Music.mgr, "Ptr*", &ep)
+        sessEnum := ComValue(13, ep)
+
+        cnt := 0
+        ComCall(3, sessEnum, "Int*", &cnt)
+
+        i := 0
+        while (i < cnt) {
+
+            cp := 0
+            ComCall(4, sessEnum, "Int", i, "Ptr*", &cp)
+            ctl := ComValue(13, cp)
+            i += 1
+
+            st := 0
+            ComCall(3, ctl, "Int*", &st)
+
+            if (st != 1)                      ; 1 = active
+                continue
+
+            ctl2 := ComObjQuery(ctl, "{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}")
+
+            pid := 0
+            ComCall(14, ctl2, "UInt*", &pid)
+
+            if (pid = 0)                      ; system sounds
+                continue
+
+            try names[StrLower(ProcessGetName(pid))] := true
+        }
+    } catch {
+        Music.nextInit := 0
+        return false
+    }
+
+    for name, _ in names {
+
+        if (InStr(musicApps, "|" name "|"))
+            return true
+
+        if (InStr(browsers, "|" name "|") && (MusicBrowserAnyAudio || MusicBrowserTitleIsMusic(name)))
+            return true
+    }
+
+    return false
+}
+
+MusicUpdate(now) {
+
+    global Music, Beh, MusicEnabled
+
+    if (!MusicEnabled) {
+        Music.on := false
+        return
+    }
+
+    if (now >= Music.nextInit) {
+        Music.nextInit := now + 20000          ; also picks up a changed default device
+        MusicInitAudio()
+    }
+
+    pk := MusicPeak()
+
+    if (pk > 0.003)
+        Music.audibleUntil := now + 2500
+
+    ; every 1.5 s: is the audible sound actually music?
+    if (now >= Music.nextScan) {
+
+        Music.nextScan := now + 1500
+
+        if (now < Music.audibleUntil && MusicScanLooksLikeMusic()) {
+            Music.hits += 1
+            Music.lastSeen := now
+        } else
+            Music.hits := 0
+    }
+
+    if (!Music.on && Music.hits >= 2)
+        Music.on := true
+    else if (Music.on && now - Music.lastSeen > 5000) {
+        Music.on := false
+        Music.hits := 0
+    }
+
+    if (!Music.on) {
+        Music.prev := pk
+        return
+    }
+
+    ; beat: a sudden jump above the recent average level
+    Music.avg := Music.avg * 0.93 + pk * 0.07
+
+    onset := (pk > 0.012 && pk > Music.avg * 1.5 + 0.004 && pk > Music.prev * 1.15 && now - Music.lastBeat > 280)
+
+    if (onset) {
+        dt := now - Music.lastBeat
+
+        if (dt >= 380 && dt <= 900)
+            Beh.beatMs := Clamp(Beh.beatMs * 0.8 + dt * 0.2, 380.0, 760.0)
+
+        Music.lastBeat := now
+        MusicBob()
+    }
+    else if (now - Beh.lastBob > Beh.beatMs * 1.35)     ; no beat found: keep the tempo
+        MusicBob()
+
+    Music.prev := pk
+}
+
+; One head bob: kick the squash/stretch spring so he dips and bounces back.
+MusicBob() {
+
+    global Beh, Music, CenterX, CenterY, BodyRadius
+
+    Beh.lastBob := A_TickCount
+
+    if (Beh.mode != "" || Beh.hopping || Beh.hp < 0.6)
+        return
+
+    Beh.svy -= 0.085
+    Beh.svx += 0.035
+
+    ; every other bob, a little note floats off
+    Music.noteSide := -Music.noteSide
+
+    if (Music.noteSide > 0)
+        AddPart(CenterX + BodyRadius * 0.95, CenterY - BodyRadius * 0.55, 0.30, -0.55, 0, 60, (Random(0, 1) ? "~" : "*"), Random(6, 7))
+    else
+        AddPart(CenterX - BodyRadius * 0.95, CenterY - BodyRadius * 0.55, -0.30, -0.55, 0, 60, (Random(0, 1) ? "~" : "*"), Random(6, 7))
+}
+
+; Headphones: a band arcing over the head and a cup on each side. They follow the
+; body's squash, and slide down from above (with a bounce) when put on.
+DrawHeadphones(winX, winY, winW, winH) {
+
+    global Beh, CenterX, CenterY, BodyRadius, CharW, CharH
+
+    hp := Beh.hp
+
+    if (hp <= 0.03)
+        return
+
+    a := BodyRadius * Beh.sx + 3
+    b := BodyRadius * Beh.sy + 3
+
+    cy := CenterY - (1.0 - Min(hp, 1.0)) * (b + 70)
+
+    n := Max(8, Round(3.14159 * Sqrt((a * a + b * b) / 2) * 0.84 / CharW))
+
+    i := 0
+    while (i < n) {
+
+        th := (168 - i * (156 / (n - 1))) * 0.0174533
+
+        px := CenterX + a * Cos(th)
+        py := cy - b * Sin(th)
+
+        dx := Abs(a * Sin(th))
+        dy := b * Cos(th)
+        ay := Abs(dy)
+
+        if (ay < 0.38 * dx)
+            ch := "-"
+        else if (dx < 0.38 * ay)
+            ch := "|"
+        else
+            ch := (dy < 0) ? "/" : "\"
+
+        DrawStr(ch, px - CharW / 2, py - CharH / 2, 12, winX, winY, winW, winH)
+        i += 1
+    }
+
+    cupY := cy - b * 0.10 - 1.5 * CharH
+
+    Loop 2 {
+        DrawStr("#|", CenterX - a - CharW, cupY + A_Index * CharH, 13, winX, winY, winW, winH)
+        DrawStr("|#", CenterX + a - CharW, cupY + A_Index * CharH, 13, winX, winY, winW, winH)
+    }
+}
+
+Spaces(n) {
+    out := ""
+    Loop Max(0, n)
+        out .= " "
+    return out
+}
+
+CenterStr(str, w) {
+    l := (w - StrLen(str)) // 2
+    return Spaces(l) str Spaces(w - StrLen(str) - l)
+}
+
+; A little ASCII card under him (or above, near the screen bottom) showing the
+; live time. It unrolls left to right, the colon blinks, and it rolls back up.
+DrawClockCard(winX, winY, winW, winH) {
+
+    global Beh, CenterX, CenterY, BodyRadius, CharW, CharH
+    global WorkLeft, WorkRight, WorkBottom
+
+    now := A_TickCount
+    t := now - Beh.clockStart
+    remaining := Beh.clockUntil - now
+
+    W := 16
+    cols := W
+
+    if (t < 260)
+        cols := Ceil(W * t / 260)
+    else if (remaining < 260)
+        cols := Ceil(W * remaining / 260)
+
+    if (cols <= 0)
+        return
+
+    timeStr := FormatTime(, "HH:mm:ss")
+    if (Mod(now // 500, 2) = 1)
+        timeStr := StrReplace(timeStr, ":", " ")
+
+    dateStr := StrUpper(FormatTime(, "ddd d MMM"))
+
+    dashes := StrReplace(Spaces(W - 2), " ", "-")
+    edge := "|" Spaces(W - 2) "|"
+
+    cardW := W * CharW
+    cardH := 4 * CharH
+    x := Round(Max(WorkLeft, Min(WorkRight - cardW, CenterX - cardW / 2)))
+    y := Round(CenterY + BodyRadius + 22)
+
+    if (y + cardH > WorkBottom)
+        y := Round(CenterY - BodyRadius - 22 - cardH)
+
+    ; Same glyphs as the dialogue panel (Consolas on the palette's dark background).
+    ; Text kinds: 2 = soft (frame), 3 = dim (date), 5 = accent (time).
+    inner := W - 2
+
+    DrawPanelStr(SubStr("." dashes ".", 1, cols), x, y, 2, winX, winY, winW, winH)
+    DrawPanelStr(SubStr("'" dashes "'", 1, cols), x, y + 3 * CharH, 2, winX, winY, winW, winH)
+
+    rowTime := y + CharH
+    rowDate := y + 2 * CharH
+
+    DrawPanelStr("|", x, rowTime, 2, winX, winY, winW, winH)
+    DrawPanelStr("|", x, rowDate, 2, winX, winY, winW, winH)
+
+    if (cols > 1) {
+        DrawPanelStr(SubStr(CenterStr(timeStr, inner), 1, cols - 1), x + CharW, rowTime, 5, winX, winY, winW, winH)
+        DrawPanelStr(SubStr(CenterStr(dateStr, inner), 1, cols - 1), x + CharW, rowDate, 3, winX, winY, winW, winH)
+    }
+
+    if (cols >= W) {
+        DrawPanelStr("|", x + (W - 1) * CharW, rowTime, 2, winX, winY, winW, winH)
+        DrawPanelStr("|", x + (W - 1) * CharW, rowDate, 2, winX, winY, winW, winH)
+    }
+}
+
+; Draws text with the dialogue panel's glyphs (opaque cells, spaces included).
+DrawPanelStr(str, x, y, kind, winX, winY, winW, winH) {
+
+    global FrameDC, CharW, CharH, CellW, CellH
+
+    ly := Round(y) - winY
+
+    if (ly < 0 || ly > winH - CharH)
+        return
+
+    Loop Parse, str {
+
+        lx := Round(x + (A_Index - 1) * CharW) - winX
+
+        if (lx < 0 || lx > winW - CharW)
+            continue
+
+        DllCall(
+            "BitBlt",
+            "Ptr", FrameDC,
+            "Int", lx,
+            "Int", ly,
+            "Int", CellW,
+            "Int", CellH,
+            "Ptr", GetTextGlyph(A_LoopField, kind).dc,
+            "Int", 0,
+            "Int", 0,
+            "UInt", 0x00CC0020
+        )
+    }
+}
+
 DrawProps(winX, winY, winW, winH) {
 
     global Beh, Parts, CenterX, CenterY, BodyRadius
 
+    DrawHeadphones(winX, winY, winW, winH)
+
     ; Foreground particles (rain, splashes, hearts, zzz, dust)
     for p in Parts
         DrawStr(p.txt, p.x, p.y, p.kind, winX, winY, winW, winH, p.rain)
+
+    if (A_TickCount < Beh.clockUntil)
+        DrawClockCard(winX, winY, winW, winH)
 
     ; Speech bubble
     if (Beh.bubble != "")

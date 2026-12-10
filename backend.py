@@ -1,11 +1,16 @@
 import os
 import re
+import html
+import json
+import time
 import ast
+import math
 import operator
 import random
 import threading
 import urllib.parse
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 import requests
 import ctypes
 from ctypes import wintypes
@@ -16,14 +21,16 @@ from pathlib import Path
 from rivescript import RiveScript
 from rapidfuzz import fuzz, process
 
-from desktop_actions.filesystem import search_files, search_folders, summarize_path, find_duplicates, plan_organization
-from desktop_actions.safety import (create_plan as create_safe_plan, execute_approved_plan, cancel_plan,
-                                    create_undo_plan, execute_undo_plan)
+from desktop_actions.filesystem import search_files, search_folders, summarize_path
 from desktop_actions.windows import list_windows, minimize_all_windows
 
 from memory_manager import MemoryManager
 from intent_router import IntentRouter, correct_typos
 from dialogue_engine import DialogueEngine
+from productivity import Productivity
+import media_control
+from lookups import Lookups
+from phrasing import fix_command_typos, normalize_command, strip_determiners
 
 
 # ============================================================
@@ -42,6 +49,8 @@ PROCESS_LOCK = threading.RLock()
 
 memory_mgr = MemoryManager(DATA_DIR, PROCESS_LOCK)
 dialogue = DialogueEngine(memory_mgr)
+lookups = Lookups()                     # unit/currency conversion, dictionary, translation
+productivity = Productivity(DATA_DIR)   # reminders, timers, lists, notes, media/system controls
 
 
 def clean_value(value, limit=100):
@@ -678,9 +687,22 @@ def custom_maximize_all():
             pass
     return f"Maximized {count} windows."
 
+_ALL_WINDOWS_RE = re.compile(
+    r"^(?:all|everything|every\s+(?:single\s+)?(?:windows?|apps?|thing)|all\s+(?:of\s+)?(?:my\s+|the\s+)?(?:open\s+)?(?:windows|apps|applications)"
+    r"|all\s+of\s+them|them\s+all|everything\s+else)$", re.I)
+
+
+def _window_target(query, verbs):
+    """'please minimise the chrome window' -> 'chrome'."""
+    value = re.sub(rf"^(?:please\s+)?(?:{verbs})\b\s*", "", str(query).strip(), flags=re.I)
+    value = re.sub(r"^(?:(?:the|my|this|that|our|window|windows|for|of|up)\s+)+", "", value, flags=re.I)
+    value = re.sub(r"\s+(?:window|windows|app|application|please)$", "", value, flags=re.I)
+    return value.strip(" ,.;:-")
+
+
 def custom_minimize_window(query):
-    query = re.sub(r"^(?:please\s+)?(?:minimize|min)\s+(?:the\s+)?(?:window\s+)?(?:for\s+)?", "", query, flags=re.I).strip()
-    if not query or query.casefold() in ["all", "everything"]:
+    query = _window_target(query, r"minimi[sz]e|min")
+    if not query or _ALL_WINDOWS_RE.match(query):
         return custom_minimize_all()
         
     wins = _get_valid_windows()
@@ -706,8 +728,8 @@ def custom_minimize_window(query):
         return f"Could not minimize '{matched_title}': {e}"
 
 def custom_maximize_window(query):
-    query = re.sub(r"^(?:please\s+)?(?:maximize|max)\s+(?:the\s+)?(?:window\s+)?(?:for\s+)?", "", query, flags=re.I).strip()
-    if not query or query.casefold() in ["all", "everything"]:
+    query = _window_target(query, r"maximi[sz]e|max")
+    if not query or _ALL_WINDOWS_RE.match(query):
         return custom_maximize_all()
         
     wins = _get_valid_windows()
@@ -1176,45 +1198,320 @@ def recommend_music(message):
 # CALCULATOR, BRIEFING, AND APP / FILE LAUNCHER
 # ============================================================
 
-OPERATORS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
+class CalcError(Exception):
+    """A calculator problem whose message is safe to show to the user."""
+
+
+_CALC_MAX_LENGTH = 200
+_CALC_MAX_POW_BITS = 12000      # stops things like 9 ** 9 ** 9 from hanging the backend
+_CALC_MAX_FACTORIAL = 1000
+_CALC_CONSTANTS = {"pi": math.pi, "e": math.e, "tau": math.tau}
+_CALC_INVERSE_TRIG = {"asin", "acos", "atan", "arcsin", "arccos", "arctan"}
+
+_NUM = r"(?:\d+(?:\.\d+)?|\.\d+)"
+_ATOM = rf"(?:{_NUM}|pi|e|tau)"
+
+
+def _calc_pow(base, exponent):
+    if isinstance(base, int) and isinstance(exponent, int) and exponent > 0:
+        if abs(base).bit_length() * exponent > _CALC_MAX_POW_BITS:
+            raise CalcError("That number would be too big for me to work out.")
+    result = base ** exponent
+    if isinstance(result, complex):
+        raise CalcError("That doesn't have a real-number answer.")
+    return result
+
+
+OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: _calc_pow,
+}
 UNARY_OPERATORS = {ast.USub: operator.neg, ast.UAdd: operator.pos}
 
 
-def calculate(expression):
-    expr = re.sub(r"^(?:calculate|compute|evaluate|work\s+out|what\s+is)\s+", "", expression.casefold()).strip(" ?.")
-    replacements = {"multiplied by": "*", "times": "*", "divided by": "/", "plus": "+", "minus": "-", "x": "*"}
-    for phrase, symbol in replacements.items():
-        expr = expr.replace(phrase, symbol)
+def _calc_whole(value, what):
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise CalcError(f"{what} needs a whole number.")
+        return int(value)
+    return value
 
+
+def _calc_round(value, digits=0):
+    digits = _calc_whole(digits, "Round's decimal places")
+    if abs(digits) > 100:
+        raise CalcError("That's too many decimal places.")
+    if isinstance(value, int) and digits >= 0:
+        return value
     try:
+        # Round half away from zero (2.5 -> 3), not Python's "banker's" rounding (2.5 -> 2).
+        rounded = Decimal(repr(value)).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return round(value, digits)
+    return int(rounded) if digits <= 0 else float(rounded)
+
+
+def _calc_factorial(value):
+    value = _calc_whole(value, "Factorial")
+    if value < 0:
+        raise CalcError("Factorial isn't defined for negative numbers.")
+    if value > _CALC_MAX_FACTORIAL:
+        raise CalcError(f"I only do factorials up to {_CALC_MAX_FACTORIAL}.")
+    return math.factorial(value)
+
+
+def _calc_log(value, base=None):
+    if base is None:
+        return math.log10(value)  # log(100) = 2, like a calculator; use ln() for natural log
+    return math.log(value, base)
+
+
+def _calc_snap(value):
+    """Clean up floating point dust such as sin(180 degrees) = 1.2e-16."""
+    return 0.0 if abs(value) < 1e-12 else value
+
+
+def _calc_functions(radians_mode):
+    def to_rad(x):
+        return x if radians_mode else math.radians(x)
+
+    def from_rad(x):
+        return x if radians_mode else math.degrees(x)
+
+    def tan(x):
+        result = math.tan(to_rad(x))
+        if abs(result) > 1e14:
+            raise CalcError("Tangent is undefined at that angle.")
+        return _calc_snap(result)
+
+    def f(fn, low=1, high=None):
+        return (fn, low, low if high is None else high)
+
+    funcs = {
+        "sin": f(lambda x: _calc_snap(math.sin(to_rad(x)))),
+        "cos": f(lambda x: _calc_snap(math.cos(to_rad(x)))),
+        "tan": f(tan),
+        "asin": f(lambda x: from_rad(math.asin(x))),
+        "acos": f(lambda x: from_rad(math.acos(x))),
+        "atan": f(lambda x: from_rad(math.atan(x))),
+        "sinh": f(math.sinh), "cosh": f(math.cosh), "tanh": f(math.tanh),
+        "sqrt": f(math.sqrt),
+        "cbrt": f(lambda x: math.copysign(abs(x) ** (1.0 / 3.0), x)),
+        "pow": f(_calc_pow, 2),
+        "exp": f(math.exp),
+        "ln": f(math.log),
+        "log": f(_calc_log, 1, 2),
+        "log10": f(math.log10),
+        "log2": f(math.log2),
+        "abs": f(abs),
+        "round": f(_calc_round, 1, 2),
+        "floor": f(math.floor),
+        "ceil": f(math.ceil),
+        "trunc": f(math.trunc),
+        "factorial": f(_calc_factorial),
+        "gcd": f(lambda a, b: math.gcd(_calc_whole(a, "GCD"), _calc_whole(b, "GCD")), 2),
+        "lcm": f(lambda a, b: abs(_calc_whole(a, "LCM") * _calc_whole(b, "LCM"))
+                 // (math.gcd(_calc_whole(a, "LCM"), _calc_whole(b, "LCM")) or 1), 2),
+        "min": f(min, 1, 50),
+        "max": f(max, 1, 50),
+        "radians": f(math.radians),
+        "degrees": f(math.degrees),
+    }
+    for short, long_name in (("asin", "arcsin"), ("acos", "arccos"), ("atan", "arctan")):
+        funcs[long_name] = funcs[short]
+    return funcs
+
+
+_CALC_FUNC_NAMES = (
+    "arcsin|arccos|arctan|asin|acos|atan|sinh|cosh|tanh|sin|cos|tan|sqrt|cbrt|exp|ln|"
+    "log10|log2|log|abs|round|floor|ceil|trunc|factorial|radians|degrees"
+)
+
+_CALC_LEAD_IN = re.compile(
+    r"^(?:(?:please|can\s+you|could\s+you)\s+)?"
+    r"(?:calculate|compute|evaluate|work\s+out|solve|convert|what\s+is|what's|whats|how\s+much\s+is)\s+"
+    r"(?:the\s+)?",
+    re.I,
+)
+
+_CALC_PHRASES = [
+    # angle conversions: "180 degrees to radians"
+    (rf"(?<![\w.])({_ATOM})\s*(?:degrees?|deg|°)\s+(?:to|in|into)\s+(?:radians?|rads?)\b", r"radians(\1)"),
+    (rf"(?<![\w.])({_ATOM})\s*(?:radians?|rads?)\s+(?:to|in|into)\s+(?:degrees?|deg)\b", r"degrees(\1)"),
+    # percentages: "20% of 150"
+    (rf"({_NUM})\s*(?:%|percent)\s+of\s+", r"(\1/100)*"),
+    # operators in words
+    (r"\bmultiplied\s+by\b|\btimes\b", "*"),
+    (r"\bdivided\s+by\b", "/"),
+    (r"\bplus\b", "+"),
+    (r"\bminus\b", "-"),
+    (r"\braised\s+to\s+the\s+power\s+of\b|\braised\s+to\b|\bto\s+the\s+power\s+of\b|\bto\s+the\s+power\b", "**"),
+    (r"\bmod(?:ulo)?\b", "%"),
+    (r"\bsquared\b", "**2"),
+    (r"\bcubed\b", "**3"),
+    (rf"(?<=[\d)])\s*x\s*(?=[\d(.])", "*"),
+    # function names in words
+    (rf"\blog(?:arithm)?\s+base\s+({_NUM})\s+of\s+({_NUM})", r"log(\2, \1)"),
+    (rf"\blog\s+({_NUM})\s+base\s+({_NUM})", r"log(\1, \2)"),
+    (r"\b(?:arc\s*sin(?:e)?|inverse\s+sin(?:e)?)\b", "asin"),
+    (r"\b(?:arc\s*cos(?:ine)?|inverse\s+cos(?:ine)?)\b", "acos"),
+    (r"\b(?:arc\s*tan(?:gent)?|inverse\s+tan(?:gent)?)\b", "atan"),
+    (r"\bsine\b", "sin"),
+    (r"\bcosine\b", "cos"),
+    (r"\btangent\b", "tan"),
+    (r"\bsquare\s+root\b|√", "sqrt"),
+    (r"\bcube\s+root\b", "cbrt"),
+    (r"\bnatural\s+log(?:arithm)?\b", "ln"),
+    (r"\babsolute\s+value\b", "abs"),
+    (r"\bceiling\b", "ceil"),
+    (rf"\b({_CALC_FUNC_NAMES})\s+of\b", r"\1"),
+    # "round 3.14159 to 2 decimals"
+    (rf"\bround\s+(-?{_NUM})\s+to\s+({_NUM})\s+(?:decimal(?:\s+places?)?|decimals|dp|digits?|places?)\b", r"round(\1, \2)"),
+    # "sqrt 16", "sin 30", "floor 3.7" -> function call syntax
+    (rf"\b({_CALC_FUNC_NAMES})\s+(-?{_ATOM})(?![\w.(])", r"\1(\2)"),
+    # "5!"
+    (rf"({_NUM})\s*!", r"factorial(\1)"),
+    # implicit multiplication: 2(3+4), (1+2)(3+4), 2pi
+    (rf"(?<![\w.])({_NUM})\s*\(", r"\1*("),
+    (r"\)\s*\(", ")*("),
+    (rf"(?<![\w.])({_NUM})\s*(pi|tau)\b", r"\1*\2"),
+]
+_CALC_PHRASES = [(re.compile(pattern), repl) for pattern, repl in _CALC_PHRASES]
+
+
+def _calc_prepare(expression):
+    """Turn a natural-language maths request into (python_expression, radians_mode)."""
+    expr = _CALC_LEAD_IN.sub("", expression.strip().casefold()).strip(" ?.")
+    expr = (expr.replace("π", "pi").replace("×", "*").replace("÷", "/")
+                .replace("−", "-").replace("^", "**"))
+
+    if len(expr) > _CALC_MAX_LENGTH:
+        raise CalcError("That expression is too long for me.")
+
+    # Run phrase rewrites first so "180 degrees to radians" isn't mistaken for a unit choice.
+    for pattern, repl in _CALC_PHRASES[:2]:
+        expr = pattern.sub(repl, expr)
+
+    # Angle unit for sin/cos/tan and their inverses: degrees unless radians are mentioned.
+    # "degrees(" / "radians(" followed by a bracket are the conversion functions, not units.
+    unit_word = r"(?:radians?|rads?|degrees?|deg)\b(?!\s*\()"
+    uses_radians = re.search(r"\b(?:radians?|rads?)\b(?!\s*\()", expr) is not None
+    uses_degrees = re.search(r"(?:\b(?:degrees?|deg)\b|°)(?!\s*\()", expr) is not None
+    if uses_radians and uses_degrees:
+        raise CalcError("Please use either degrees or radians in one calculation, not both.")
+    expr = re.sub(r"\b(?:in\s+|as\s+)?" + unit_word + r"|°", " ", expr)
+
+    for pattern, repl in _CALC_PHRASES[2:]:
+        expr = pattern.sub(repl, expr)
+
+    return expr.strip(), uses_radians
+
+
+def _calc_evaluate(node, funcs):
+    if isinstance(node, ast.Expression):
+        return _calc_evaluate(node.body, funcs)
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in _CALC_CONSTANTS:
+            return _CALC_CONSTANTS[node.id]
+        raise CalcError(f"I don't know what '{node.id}' means in a calculation.")
+    if isinstance(node, ast.UnaryOp) and type(node.op) in UNARY_OPERATORS:
+        return UNARY_OPERATORS[type(node.op)](_calc_evaluate(node.operand, funcs))
+    if isinstance(node, ast.BinOp) and type(node.op) in OPERATORS:
+        return OPERATORS[type(node.op)](_calc_evaluate(node.left, funcs), _calc_evaluate(node.right, funcs))
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.keywords:
+            raise CalcError("Unsupported expression")
+        name = node.func.id
+        if name not in funcs:
+            raise CalcError(f"I don't know the function '{name}'.")
+        fn, low, high = funcs[name]
+        args = [_calc_evaluate(arg, funcs) for arg in node.args]
+        if not low <= len(args) <= high:
+            expected = str(low) if low == high else f"{low} to {high}"
+            raise CalcError(f"{name} needs {expected} value(s) in brackets.")
+        return fn(*args)
+    raise CalcError("Unsupported expression")
+
+
+def _calc_format(value):
+    if isinstance(value, bool):
+        raise CalcError("Unsupported expression")
+    if isinstance(value, complex):
+        raise CalcError("That doesn't have a real-number answer.")
+    if isinstance(value, int):
+        if abs(value).bit_length() > 100:  # roughly 30+ digits: show scientific notation
+            return format(Decimal(value), ".10e")
+        return str(value)
+    if math.isnan(value) or math.isinf(value):
+        raise CalcError("That doesn't have a usable answer.")
+    value = float(f"{value:.12g}")  # trims floating point noise: 0.1 + 0.2 -> 0.3
+    if value.is_integer() and abs(value) < 1e15:
+        return str(int(value))
+    return repr(value)
+
+
+def calculate(expression):
+    try:
+        expr, radians_mode = _calc_prepare(expression)
         tree = ast.parse(expr, mode="eval")
+        result = _calc_format(_calc_evaluate(tree, _calc_functions(radians_mode)))
 
-        def evaluate(node):
-            if isinstance(node, ast.Expression):
-                return evaluate(node.body)
-            if isinstance(node, ast.Constant) and type(node.value) in (int, float):
-                return node.value
-            if isinstance(node, ast.UnaryOp) and type(node.op) in UNARY_OPERATORS:
-                return UNARY_OPERATORS[type(node.op)](evaluate(node.operand))
-            if isinstance(node, ast.BinOp) and type(node.op) in OPERATORS:
-                return OPERATORS[type(node.op)](evaluate(node.left), evaluate(node.right))
-            raise ValueError("Unsupported expression")
-
-        return str(evaluate(tree))
+        # Make inverse trig answers unambiguous, since degrees are the default.
+        body = tree.body
+        if isinstance(body, ast.Call) and isinstance(body.func, ast.Name) and body.func.id in _CALC_INVERSE_TRIG:
+            result += " radians" if radians_mode else " degrees"
+        return result
+    except CalcError as error:
+        return str(error)
+    except ZeroDivisionError:
+        return "I can't divide by zero."
+    except OverflowError:
+        return "That number is too big for me to work with."
+    except ValueError:
+        return "That's outside what that function can handle (for example, the square root of a negative number)."
     except Exception:
-        return "I couldn't calculate that. Please provide a basic arithmetic expression."
+        return ("I couldn't calculate that. Try something like '2 ^ 8', 'sin 30 degrees', "
+                "'sqrt 144' or 'round 3.14159 to 2 decimals'.")
 
 
 def morning_briefing():
-    return (
-        append_address("Good morning!", address_user(formal=True))
-        + " Here's your daily briefing.\n\n"
-        + get_fact()
-        + "\n\nWeather:\n"
-        + get_weather(force_today=True)
-        + "\n\nNews:\n"
-        + get_news()
-    )
+    """Build a compact daily digest with plain-text headings and one divider."""
+    today = datetime.now().strftime("%A, %B %d, %Y")
+    greeting = append_address("Good morning!", address_user(formal=True))
+    fact = get_fact().strip()
+    weather = get_weather(force_today=True).strip()
+    news = get_news().strip()
+
+    # Avoid duplicating the introductory phrase under TOP STORIES.
+    news = re.sub(
+        r"^Here are some recent headlines:\s*",
+        "",
+        news,
+        flags=re.I
+    ).strip()
+
+    return "\n".join([
+        "DAILY BRIEFING",
+        today,
+        "",
+        greeting,
+        "Here’s your daily overview.",
+        "[[OBSERVER_BRIEFING_RULE_V1]]",
+        "THE DAILY FACT",
+        fact,
+        "WEATHER",
+        weather,
+        "TOP STORIES",
+        news,
+        "That’s your briefing. Have a great day!",
+    ])
 
 
 _SHORTCUT_CACHE = None
@@ -1283,6 +1580,20 @@ def find_and_launch_app(app_name):
     if not raw_target:
         return "Tell me which application, file, or folder you'd like me to open."
 
+    # "the calculator app" -> "calculator", "my downloads folder" -> Downloads
+    if not re.search(r"[\\/:]", raw_target):
+        cleaned = strip_determiners(raw_target) or raw_target
+        folder_word = re.sub(r"\s+(?:folder|directory|dir)$", "", cleaned, flags=re.I).casefold()
+        if folder_word in _KNOWN_FOLDERS:
+            folder = Path.home() / _KNOWN_FOLDERS[folder_word]
+            if folder.is_dir():
+                try:
+                    os.startfile(str(folder))
+                    return f"Opening {folder.name}!"
+                except OSError as error:
+                    return f"I found {folder}, but Windows couldn't open it: {error}"
+        raw_target = cleaned
+
     candidate = Path(os.path.expandvars(os.path.expanduser(raw_target)))
     try:
         if candidate.exists():
@@ -1295,12 +1606,19 @@ def find_and_launch_app(app_name):
     builtin = {
         "notepad": "notepad.exe", "calculator": "calc.exe", "calc": "calc.exe",
         "paint": "mspaint.exe", "file explorer": "explorer.exe", "explorer": "explorer.exe",
-        "task manager": "taskmgr.exe", "command prompt": "cmd.exe", "terminal": "wt.exe"
+        "task manager": "taskmgr.exe", "command prompt": "cmd.exe", "terminal": "wt.exe",
+        "files": "explorer.exe", "file manager": "explorer.exe", "this pc": "explorer.exe",
+        "my computer": "explorer.exe", "cmd": "cmd.exe", "command line": "cmd.exe",
+        "powershell": "powershell.exe", "snipping tool": "snippingtool.exe", "control panel": "control.exe",
+        "settings": "ms-settings:", "windows settings": "ms-settings:",
     }
     if target in builtin:
         import subprocess
         try:
-            subprocess.Popen([builtin[target]])
+            if builtin[target].endswith(":"):
+                os.startfile(builtin[target])
+            else:
+                subprocess.Popen([builtin[target]])
             return f"Opening {raw_target}!"
         except OSError:
             pass
@@ -1308,9 +1626,15 @@ def find_and_launch_app(app_name):
     shortcuts = _get_cached_shortcuts()
     if shortcuts:
         names = [name for name, _path in shortcuts]
-        match = process.extractOne(target, [name.casefold() for name in names], scorer=fuzz.ratio, score_cutoff=78)
+        lowered_names = [name.casefold() for name in names]
+        match = process.extractOne(target, lowered_names, scorer=fuzz.ratio, score_cutoff=78)
+        if not match and len(target) >= 3:
+            # "chrome" -> "Google Chrome": the spoken name is one whole word of the shortcut's name
+            partial = [name for name in lowered_names if re.search(rf"\b{re.escape(target)}\b", name)]
+            if partial:
+                match = (min(partial, key=len), 100)
         if match:
-            index = [name.casefold() for name in names].index(match[0])
+            index = lowered_names.index(match[0])
             display_name, shortcut_path = shortcuts[index]
             try:
                 os.startfile(shortcut_path)
@@ -1385,8 +1709,31 @@ def summarize_from_message(message):
             if candidate.exists():
                 path = candidate
     if path is None:
+        known, _label = _folder_from_message(message)
+        path = known
+    if path is None:
         return 'Please give me a folder or file path in quotation marks, for example: summarise "C:\\Users\\You\\Downloads".'
     return summarize_path(path)
+
+# ----- Folder helpers shared by the file adapters -----
+
+_KNOWN_FOLDERS = {
+    "downloads": "Downloads", "download": "Downloads", "documents": "Documents", "desktop": "Desktop",
+    "pictures": "Pictures", "photos": "Pictures", "music": "Music", "videos": "Videos",
+}
+
+
+def _folder_from_message(message):
+    """A quoted path, or a well-known folder in the user's home. Returns (Path or None, label)."""
+    quoted = _extract_quoted_path(message)
+    if quoted is not None:
+        return (quoted if quoted.is_dir() else None), str(quoted)
+    for word, folder in _KNOWN_FOLDERS.items():
+        if re.search(rf"\b{word}\b", message, re.I):
+            path = Path.home() / folder
+            return (path if path.is_dir() else None), folder
+    return None, ""
+
 
 # ============================================================
 # INTENT DISPATCHER
@@ -1453,7 +1800,7 @@ def dispatch_intent(intent, message):
     if intent == "calculator":
         return calculate(message)
     if intent == "app_launch":
-        match = re.search(r"\b(?:open|launch|start)\s+(.+)$", message, re.I)
+        match = re.search(r"\b(?:open(?:\s+up)?|launch|start|run|fire\s+up|boot\s+up|bring\s+up|pull\s+up)\s+(.+)$", message, re.I)
         return find_and_launch_app(match.group(1)) if match else "Which application would you like me to open?"
     if intent == "morning":
         return morning_briefing()
@@ -1463,21 +1810,6 @@ def dispatch_intent(intent, message):
         return search_folders_from_message(message)
     if intent == "file_summary":
         return summarize_from_message(message)
-    if intent == "duplicate_search":
-        return duplicates_from_message(message)
-    if intent == "folder_organize":
-        return organize_from_message(message)
-    if intent == "folder_undo":
-        return undo_organization_from_message()
-    if intent == "_confirm_organize":
-        match = re.fullmatch(r"\s*confirm\s+organi[sz]e\s+([A-Za-z0-9_-]+)\s*", message, re.I)
-        return execute_approved_plan(match.group(1)) if match else "Approval command not recognised."
-    if intent == "_cancel_organize":
-        match = re.fullmatch(r"\s*cancel\s+organi[sz]e\s+([A-Za-z0-9_-]+)\s*", message, re.I)
-        return "Pending organisation cancelled." if match and cancel_plan(match.group(1)) else "No matching pending plan was found."
-    if intent == "_confirm_undo":
-        match = re.fullmatch(r"\s*confirm\s+undo\s+([A-Za-z0-9_-]+)\s*", message, re.I)
-        return execute_undo_plan(match.group(1)) if match else "Undo approval command not recognised."
     if intent == "window_list":
         return custom_list_windows()
     if intent == "window_minimize_all":
@@ -1485,6 +1817,160 @@ def dispatch_intent(intent, message):
     if intent == "window_maximize_all":
         return custom_maximize_all()
     return None
+
+
+# ============================================================
+# YOUTUBE MUSIC CHECK  (for the Observer's headphones)
+# ============================================================
+# The AHK script sends "__YTMUSIC__:<browser tab title>". We look the video up
+# on the YouTube Data API and answer "music" (category 10), "other" or
+# "unknown" (not looked up yet / no API key / lookup failed). Answers are cached
+# on disk, so each song is only looked up once.
+#
+# Setup: create a free key (Google Cloud Console -> enable "YouTube Data API v3"
+# -> Credentials -> API key) and put it in  data/youtube_api_key.txt  or in the
+# YOUTUBE_API_KEY environment variable.
+# Quota: 10,000 units/day free; a NEW song costs 101, so ~99 new songs a day.
+
+YT_API = "https://www.googleapis.com/youtube/v3"
+YT_MUSIC_CATEGORY_ID = "10"
+YT_CACHE_FILE = DATA_DIR / "youtube_music_cache.json"
+YT_KEY_FILE = DATA_DIR / "youtube_api_key.txt"
+
+_yt_lock = threading.Lock()      # separate from PROCESS_LOCK so chat is never blocked
+_yt_inflight = set()
+_yt_retry_after = {}
+_yt_quota_until = 0.0
+_yt_warned_no_key = False
+_yt_cache = {}
+
+
+def _yt_load_cache():
+    global _yt_cache
+    try:
+        data = json.loads(YT_CACHE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            _yt_cache = {k: v for k, v in data.items() if v in ("music", "other")}
+    except (OSError, ValueError):
+        _yt_cache = {}
+
+
+def _yt_save_cache():
+    try:
+        tmp = YT_CACHE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(_yt_cache, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, YT_CACHE_FILE)
+    except OSError:
+        pass
+
+
+def _yt_api_key():
+    key = os.environ.get("YOUTUBE_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        return YT_KEY_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _yt_clean_title(raw):
+    """'(3) Song - Artist - YouTube - Brave'  ->  'Song - Artist'"""
+    t = (raw or "").strip()
+    t = re.sub(r"^\(\d+\)\s*", "", t)                      # notification count
+    t = re.sub(r"\s+-\s+YouTube\b.*$", "", t, flags=re.I)  # site + browser name
+    return t.strip()
+
+
+def _yt_norm(text):
+    return re.sub(r"\W+", "", html.unescape(text or "").casefold())
+
+
+def _yt_get(path, params):
+    response = requests.get(f"{YT_API}/{path}", params=params, headers=HEADERS, timeout=8)
+    response.raise_for_status()
+    return response.json()
+
+
+def _yt_lookup(title):
+    """Returns 'music', 'other', or None if it could not be worked out."""
+    global _yt_quota_until, _yt_warned_no_key
+
+    key = _yt_api_key()
+    if not key:
+        if not _yt_warned_no_key:
+            _yt_warned_no_key = True
+            print(f"[YOUTUBE] No API key found. Put one in {YT_KEY_FILE} to enable music detection by category.", flush=True)
+        return None
+
+    try:
+        found = _yt_get("search", {"part": "snippet", "q": title, "type": "video", "maxResults": 5, "key": key})
+
+        want = _yt_norm(title)
+        video_id = None
+        for item in found.get("items", []):
+            if _yt_norm(item.get("snippet", {}).get("title", "")) == want:
+                video_id = item.get("id", {}).get("videoId")
+                break
+        if not video_id:
+            print(f"[YOUTUBE] No exact title match for {title!r}", flush=True)
+            return None
+
+        vids = _yt_get("videos", {"part": "snippet", "id": video_id, "key": key})
+        items = vids.get("items", [])
+        if not items:
+            return None
+
+        category = items[0].get("snippet", {}).get("categoryId")
+        return "music" if category == YT_MUSIC_CATEGORY_ID else "other"
+
+    except requests.HTTPError as error:
+        status = error.response.status_code if error.response is not None else 0
+        print(f"[YOUTUBE] API error {status}", flush=True)
+        if status in (403, 429):                 # quota used up, bad key or rate limit
+            _yt_quota_until = time.time() + 3600
+        return None
+    except (requests.RequestException, ValueError, KeyError) as error:
+        print(f"[YOUTUBE] Lookup failed: {error}", flush=True)
+        return None
+
+
+def _yt_worker(title, key_norm):
+    result = None
+    try:
+        result = _yt_lookup(title)
+    finally:
+        with _yt_lock:
+            _yt_inflight.discard(key_norm)
+            if result:
+                _yt_cache[key_norm] = result
+                _yt_save_cache()
+                print(f"[YOUTUBE] {title!r} -> {result}", flush=True)
+            else:
+                _yt_retry_after[key_norm] = time.time() + 600
+
+
+def classify_youtube_title(raw_title):
+    """'music', 'other' or 'unknown'. Never blocks: a cache miss starts a background lookup."""
+    title = _yt_clean_title(raw_title)
+    if not title:
+        return "unknown"
+
+    key_norm = _yt_norm(title)
+    now = time.time()
+
+    with _yt_lock:
+        if key_norm in _yt_cache:
+            return _yt_cache[key_norm]
+        if key_norm in _yt_inflight or now < _yt_retry_after.get(key_norm, 0) or now < _yt_quota_until:
+            return "unknown"
+        _yt_inflight.add(key_norm)
+
+    threading.Thread(target=_yt_worker, args=(title, key_norm), daemon=True).start()
+    return "unknown"
+
+
+_yt_load_cache()
 
 
 # ============================================================
@@ -1497,15 +1983,22 @@ def process_message(message):
     if not raw_text:
         return "I didn't catch that."
 
+    if raw_text == "__WEATHER__":
+    	return get_weather(force_today=True)
+
     if raw_text == "__MORNING__":
-        return dispatch_intent("morning", raw_text)
+    	return dispatch_intent("morning", raw_text)
 
     # 2. Clean up text and handle minor spelling mistakes
     text = strip_observer_wake_word(raw_text)
+    productivity_reply = productivity.handle(text)
+    lookup_result = lookups.handle(text) if productivity_reply is None else None
     cleaned_text = correct_typos(text)
     if cleaned_text != text:
         print(f"[TYPO] {text!r} -> {cleaned_text!r}")
     text = cleaned_text
+    # Same message without the polite wrapping ("can you open the calculator please" -> "open the calculator").
+    command_text = fix_command_typos(normalize_command(text, greetings=False))
 
     # 3 & 4 & 5. Identify intent, check conversation context, and distinguish command vs chat
     context = memory_mgr.get_recent_context_summary()
@@ -1514,39 +2007,59 @@ def process_message(message):
     intent = None
     is_command = False
     topic = None
+    raw_result = None
 
-    lowered_text = text.casefold()
-    if re.search(r"\blist\s+windows?\b|\bshow\s+windows?\b|\bwhat\s+windows\b", lowered_text):
+    lowered_text = command_text.casefold()
+    # "min(3, 4)" / "max(3, 4)" are maths, not window commands.
+    math_call = bool(re.search(r"\b(?:min|max)\s*\(", lowered_text))
+    # "how do I minimize a window?" is a question, not an order.
+    is_question = bool(re.match(r"^(?:what|how|why|when|where|who|which|does|do|did|is|are|was|were|should)\b", lowered_text))
+    if productivity_reply is not None:
+        reply = dialogue.wrap_command_response("productivity", productivity_reply, text)
+        intent = "productivity"
+        is_command = True
+        topic = "productivity"
+    elif lookup_result is not None:
+        reply, intent = lookup_result
+        is_command = True
+        topic = "lookup"
+    elif re.search(r"\b(?:list|show|display|see|get)\s+(?:me\s+)?(?:all\s+)?(?:(?:my|the|your)\s+)?(?:open\s+|running\s+)?(?:windows?|apps|applications|programs)\b"
+                   r"|\bwhat\s+(?:windows|apps|applications|programs)\b|\bwhat(?:'s|\s+is)\s+(?:currently\s+)?open\b", lowered_text):
         raw_result = custom_list_windows()
         intent = "window_list"
         is_command = True
         topic = "windows"
-    elif re.search(r"\bminimi[sz]e\b|\bmin\b", lowered_text):
-        if re.search(r"\b(?:all|everything)\b", lowered_text):
+    elif not math_call and not is_question and re.search(r"\bminimi[sz]e\b|^(?:please\s+)?min\b", lowered_text):
+        if re.search(r"\b(?:all|everything|every\s+windows?)\b", lowered_text):
             raw_result = custom_minimize_all()
             intent = "window_minimize_all"
         else:
-            raw_result = custom_minimize_window(text)
+            raw_result = custom_minimize_window(command_text)
             intent = "window_minimize"
         is_command = True
         topic = "windows"
-    elif re.search(r"\bmaximi[sz]e\b|\bmax\b", lowered_text):
-        if re.search(r"\b(?:all|everything)\b", lowered_text):
+    elif not math_call and not is_question and re.search(r"\bmaximi[sz]e\b|^(?:please\s+)?max\b", lowered_text):
+        if re.search(r"\b(?:all|everything|every\s+windows?)\b", lowered_text):
             raw_result = custom_maximize_all()
             intent = "window_maximize_all"
         else:
-            raw_result = custom_maximize_window(text)
+            raw_result = custom_maximize_window(command_text)
             intent = "window_maximize"
         is_command = True
         topic = "windows"
     else:
         intent, is_command, topic = router.classify(text, context, has_active_riddle=bool(current_riddle))
+        if not is_command and command_text != text:
+            # Retry without the "can you ... please" wrapping so polite phrasing reaches the same commands.
+            alt_intent, alt_is_command, alt_topic = router.classify(command_text, context, has_active_riddle=bool(current_riddle))
+            if alt_is_command and alt_intent is not None:
+                intent, is_command, topic, text = alt_intent, alt_is_command, alt_topic, command_text
 
     print(f"[ROUTE] mood={dialogue.current_mood} | intent={intent} | cmd={is_command} | topic={topic}")
 
     # 6 & 7. Execute functional command or generate conversational dialogue
-    if is_command and intent is not None:
-        if "window_" not in intent and 'raw_result' not in locals():
+    if reply is None and is_command and intent is not None:
+        if raw_result is None and "window_" not in intent:
             raw_result = dispatch_intent(intent, text)
         if raw_result is not None:
             memory_mgr.last_command_executed = intent
@@ -1568,7 +2081,13 @@ def process_message(message):
         else:
             sync_rivescript_user()
             rs_reply = rs.reply("localuser", text)
-            if rs_reply.startswith("EXEC_APP:"):
+            if rs_reply.startswith("EXEC_APP:") and re.match(
+                    r"^(?:EXEC_APP:\s*)?(?:up\b|talking\b|chatting\b|a\s+(?:conversation|chat)\b|the\s+conversation\b|to\s+me\b|with\s+me\b|about\b|more\b|a\s+bit\b|over\b|again\b)",
+                    rs_reply, re.I):
+                # "start talking" / "open up to me" are chat, not an app to launch
+                reply = dialogue.handle_fallback(text, "I'm not sure how to respond to that.", context)
+                reply = personalize_reply(reply)
+            elif rs_reply.startswith("EXEC_APP:"):
                 app = rs_reply.replace("EXEC_APP:", "").strip()
                 raw_result = find_and_launch_app(app)
                 reply = dialogue.wrap_command_response("app_launch", raw_result, text)
@@ -1581,7 +2100,7 @@ def process_message(message):
 
     # 9. Save relevant long-term memories (avoid saving trivial noise)
     memory_mgr.touch_interaction()
-    if topic and topic not in ("identity", "memory", "apps", "files", "windows"):
+    if topic and topic not in ("identity", "memory", "apps", "files", "windows", "productivity", "lookup"):
         memory_mgr.record_topic_mention(topic, snippet=text if not is_command else None)
 
     # 10. Update the creature's mood
@@ -1615,9 +2134,17 @@ class CreatureHandler(BaseHTTPRequestHandler):
         if route == "/health":
             self._send_text(200, "Creature backend online")
         elif route == "/idle":
-            with PROCESS_LOCK:
-                idle_msg = dialogue.get_idle_dialogue() or ""
+            # Reminders that have come due take priority over idle chatter.
+            due = productivity.pop_due()
+            if due:
+                idle_msg = "\n".join(due)
+            else:
+                with PROCESS_LOCK:
+                    idle_msg = dialogue.get_idle_dialogue() or ""
             self._send_text(200, idle_msg)
+        elif route == "/due":
+            # Cheap endpoint the Observer can poll every few seconds: empty body unless something fired.
+            self._send_text(200, "\n".join(productivity.pop_due()))
         else:
             self._send_text(404, "Not found")
 
@@ -1647,6 +2174,16 @@ class CreatureHandler(BaseHTTPRequestHandler):
             message = body.decode("utf-8").strip()
         except UnicodeDecodeError:
             self._send_text(400, "Request body must be valid UTF-8.")
+            return
+
+        # Which media session (Spotify, a browser tab ...) is playing right now. Answered from a cache.
+        if message == "__MEDIA__":
+            self._send_text(200, media_control.status_line())
+            return
+
+        # Music check from the Observer: answered straight away, outside PROCESS_LOCK.
+        if message.startswith("__YTMUSIC__:"):
+            self._send_text(200, classify_youtube_title(message[len("__YTMUSIC__:"):]))
             return
 
         print(f"[REQUEST] Received {len(message)} characters", flush=True)

@@ -1,7 +1,6 @@
-"""Read-only filesystem inspection and conservative organisation planning."""
+"""Read-only filesystem inspection."""
 from pathlib import Path
-from collections import defaultdict, Counter
-import hashlib
+from collections import defaultdict
 import os
 
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "AppData", "$Recycle.Bin"}
@@ -96,88 +95,3 @@ def summarize_path(path):
         except OSError: continue
     types = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())) or "No files"
     return f"Folder: {p}\nFiles: {sum(counts.values())}\nTotal size: {total:,} bytes\nFile types: {types}\nExamples: {', '.join(sample) if sample else 'None'}"
-
-
-def _sha256(path, chunk_size=1024*1024):
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(chunk_size), b""): digest.update(chunk)
-    return digest.hexdigest()
-
-
-def find_duplicates(directory):
-    by_size = defaultdict(list)
-    for path in _walk(directory):
-        try: by_size[path.stat().st_size].append(path)
-        except OSError: continue
-    groups = []
-    for paths in by_size.values():
-        if len(paths) < 2: continue
-        by_hash = defaultdict(list)
-        for path in paths:
-            try: by_hash[_sha256(path)].append(str(path))
-            except OSError: continue
-        groups.extend(group for group in by_hash.values() if len(group) > 1)
-    return groups
-
-
-CATEGORY_BY_EXTENSION = {
-    **{e: "Documents" for e in (".pdf", ".doc", ".docx", ".txt", ".rtf", ".odt", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".md")},
-    **{e: "Images" for e in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".svg")},
-    **{e: "Audio" for e in (".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg")},
-    **{e: "Video" for e in (".mp4", ".mov", ".mkv", ".avi", ".webm")},
-    **{e: "Archives" for e in (".zip", ".7z", ".rar", ".tar", ".gz")},
-    **{e: "Code" for e in (".py", ".ahk", ".js", ".ts", ".html", ".css", ".json", ".sql", ".java", ".cpp", ".h")},
-}
-CATEGORIES = {"Documents", "Images", "Audio", "Video", "Archives", "Code", "Other", "Mixed"}
-
-
-def _folder_profile(folder):
-    """Summarise a folder without following links; cap inspection for responsiveness."""
-    counts = Counter()
-    total_bytes = 0
-    file_count = 0
-    for file_path in _walk(folder, max_files=2000):
-        try:
-            counts[CATEGORY_BY_EXTENSION.get(file_path.suffix.casefold(), "Other")] += 1
-            total_bytes += file_path.stat().st_size
-            file_count += 1
-        except OSError:
-            continue
-    name = folder.name.casefold().replace("_", " ").replace("-", " ")
-    name_rules = {
-        "Documents": ("document", "school", "homework", "notes", "paper", "report"),
-        "Images": ("image", "photo", "picture", "screenshot", "wallpaper"),
-        "Audio": ("audio", "music", "sound", "podcast"),
-        "Video": ("video", "movie", "clip", "recording"),
-        "Archives": ("archive", "backup", "compressed"),
-        "Code": ("code", "source", "program", "development"),
-    }
-    for category, keywords in name_rules.items():
-        if any(word in name for word in keywords):
-            return category, file_count, total_bytes, counts
-    if not counts:
-        return "Mixed", file_count, total_bytes, counts
-    category, number = counts.most_common(1)[0]
-    # Only auto-suggest a content category when it clearly dominates.
-    if number / sum(counts.values()) >= 0.70 and category != "Other":
-        return category, file_count, total_bytes, counts
-    return "Mixed", file_count, total_bytes, counts
-
-
-def plan_organization(directory):
-    """Preview immediate files and folders. Folder moves are whole-folder moves."""
-    root = _safe_root(directory)
-    plan = []
-    for path in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
-        if path.is_symlink():
-            continue
-        if path.is_file():
-            category = CATEGORY_BY_EXTENSION.get(path.suffix.casefold(), "Other")
-            plan.append({"kind": "file", "source": str(path), "category": category,
-                         "size": path.stat().st_size, "file_count": 1})
-        elif path.is_dir() and path.name.casefold() not in {c.casefold() for c in CATEGORIES}:
-            category, count, size, _ = _folder_profile(path)
-            plan.append({"kind": "folder", "source": str(path), "category": category,
-                         "size": size, "file_count": count})
-    return plan

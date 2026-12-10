@@ -42,13 +42,13 @@ class DialogueEngine:
             baseline = state["personality"].get("baseline_mood", "Calm")
 
             # Event-driven mood shifts
-            if intent in ("wikipedia", "fact", "riddle", "chat_smalltalk"):
+            if intent in ("wikipedia", "fact", "riddle", "chat_smalltalk", "dictionary", "translation"):
                 self.shift_mood("Curious", 1)
                 return
             if intent in ("chat_ack", "joke", "name_update", "preferences_update", "memory_remember_fact") and command_succeeded:
                 self.shift_mood("Pleased", 1)
                 return
-            if intent in ("calculator", "file_search", "folder_search", "folder_organize", "app_launch", "file_summary", "duplicate_search"):
+            if intent in ("calculator", "file_search", "folder_search", "folder_organize", "app_launch", "file_summary", "duplicate_search", "productivity", "conversion"):
                 self.shift_mood("Focused", 1)
                 return
             if len(text.split()) <= 2 and intent in (None, "chat_ack"):
@@ -344,6 +344,13 @@ class DialogueEngine:
                 return (
                     f"{raw_result} Make sure the app is installed or try giving me the exact folder or file path."
                 )
+
+        # 1b. Reminders, timers, lists and notes: short confirmations get a light touch
+        if intent == "productivity":
+            confirmations = ("Okay,", "Timer set", "Alarm set", "Added", "Noted", "Checked off", "Pomodoro started")
+            if mood in ("Quiet", "Focused") or "\n" in raw_result or not raw_result.startswith(confirmations):
+                return raw_result
+            return random.choice(("", "", "Got it! ", "Done! ", "Sure thing. ")) + raw_result
 
         # 2. Calculator natural phrasing
         if intent == "calculator":
