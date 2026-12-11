@@ -1,47 +1,69 @@
-"""Windows window-management helpers; safe no-op responses on other platforms."""
+"""Windows window-management helpers with safe non-Windows fallbacks."""
+
+from __future__ import annotations
+
 import os
 
-def list_windows():
+
+def _windows_api():
+    """Load the Windows API lazily so importing this module is portable."""
+    if os.name != "nt":
+        return None
+
+    import ctypes
+    from ctypes import wintypes
+
+    return ctypes, wintypes, ctypes.windll.user32
+
+
+def list_windows() -> str:
     if os.name != "nt":
         return "Window listing is currently supported on Windows only."
+
     try:
-        import ctypes
-        from ctypes import wintypes
-        user32 = ctypes.windll.user32
-        titles = []
-        EnumWindows = user32.EnumWindows
-        EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        ctypes, wintypes, user32 = _windows_api()
+        titles: list[str] = []
+
         def callback(hwnd, _):
-            if user32.IsWindowVisible(hwnd):
-                length = user32.GetWindowTextLengthW(hwnd)
-                if length:
-                    buffer = ctypes.create_unicode_buffer(length + 1)
-                    user32.GetWindowTextW(hwnd, buffer, length + 1)
-                    title = buffer.value.strip()
-                    if title:
-                        titles.append(title)
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+
+            buffer = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buffer, length + 1)
+            title = buffer.value.strip()
+            if title:
+                titles.append(title)
             return True
-        EnumWindows(EnumWindowsProc(callback), 0)
-        return "Open windows:\n" + "\n".join(f"- {t}" for t in titles[:40]) if titles else "No titled windows found."
-    except Exception as exc:
+
+        callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows(callback_type(callback), 0)
+        if not titles:
+            return "No titled windows found."
+        return "Open windows:\n" + "\n".join(f"- {title}" for title in titles[:40])
+    except (AttributeError, OSError, TypeError, ValueError) as exc:
         return f"Could not list windows: {exc}"
 
-def minimize_all_windows():
+
+def minimize_all_windows() -> str:
     if os.name != "nt":
         return "Minimise-all is currently supported on Windows only."
+
     try:
-        import ctypes
-        # SW_MINIMIZE = 6; skip invisible and already-minimized windows.
-        user32 = ctypes.windll.user32
-        count = 0
-        EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_long)
+        ctypes, wintypes, user32 = _windows_api()
+        minimized = 0
+
         def callback(hwnd, _):
-            nonlocal count
+            nonlocal minimized
             if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
-                user32.ShowWindow(hwnd, 6)
-                count += 1
+                user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+                minimized += 1
             return True
-        user32.EnumWindows(EnumWindowsProc(callback), 0)
-        return f"Minimised {count} window(s)."
-    except Exception as exc:
+
+        callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows(callback_type(callback), 0)
+        return f"Minimised {minimized} window(s)."
+    except (AttributeError, OSError, TypeError, ValueError) as exc:
         return f"Could not minimise windows: {exc}"

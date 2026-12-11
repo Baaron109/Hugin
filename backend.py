@@ -11,6 +11,12 @@ import threading
 import urllib.parse
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
+
+from dependency_check import ensure_dependencies
+
+if __name__ == "__main__" and not ensure_dependencies():
+    raise SystemExit(1)
+
 import requests
 import ctypes
 from ctypes import wintypes
@@ -22,7 +28,6 @@ from rivescript import RiveScript
 from rapidfuzz import fuzz, process
 
 from desktop_actions.filesystem import search_files, search_folders, summarize_path
-from desktop_actions.windows import list_windows, minimize_all_windows
 
 from memory_manager import MemoryManager
 from intent_router import IntentRouter, correct_typos
@@ -31,6 +36,7 @@ from productivity import Productivity
 import media_control
 from lookups import Lookups
 from phrasing import fix_command_typos, normalize_command, strip_determiners
+from semantic import SemanticEngine
 
 
 # ============================================================
@@ -51,6 +57,7 @@ memory_mgr = MemoryManager(DATA_DIR, PROCESS_LOCK)
 dialogue = DialogueEngine(memory_mgr)
 lookups = Lookups()                     # unit/currency conversion, dictionary, translation
 productivity = Productivity(DATA_DIR)   # reminders, timers, lists, notes, media/system controls
+semantic_engine = SemanticEngine()      # offline linguistic frames + concept graph
 
 
 def clean_value(value, limit=100):
@@ -1909,8 +1916,12 @@ def dispatch_intent(intent, message):
     if intent == "calculator":
         return calculate(message)
     if intent == "app_launch":
-        match = re.search(r"\b(?:open(?:\s+up)?|launch|start|run|fire\s+up|boot\s+up|bring\s+up|pull\s+up)\s+(.+)$", message, re.I)
-        return find_and_launch_app(match.group(1)) if match else "Which application would you like me to open?"
+        match = re.search(
+            r"\b(?:open(?:\s+up)?|launch|start|run|fire\s+up|boot\s+up|bring\s+up|pull\s+up)\s+(.+)$|\bget\s+(.+?)\s+up\b",
+            message, re.I
+        )
+        target = (match.group(1) or match.group(2)).strip() if match else None
+        return find_and_launch_app(target) if target else "Which application would you like me to open?"
     if intent == "morning":
         return morning_briefing()
     if intent == "file_search":
@@ -2132,6 +2143,24 @@ def _classify_message(text, command_text, context):
         intent, raw_result, topic = window_result
         return intent, True, topic, raw_result, text
 
+    semantic_frame = semantic_engine.interpret(text, context)
+    semantic_text = semantic_frame.get("normalized_text", text)
+
+    # Recognise compound requests, but don't let the legacy single-command
+    # router accidentally treat the entire sentence as one application name.
+    # Multi-command execution will be added only with per-step validation.
+    if semantic_frame.get("is_multi_action"):
+        return "semantic_multi_action", False, "multi_action", None, text
+
+    # Resolve short follow-ups and explicit corrections before the ordinary
+    # router sees them (otherwise "open it" could be interpreted literally).
+    if semantic_text != text and semantic_frame.get("is_actionable"):
+        semantic_intent, semantic_is_command, semantic_topic = router.classify(
+            semantic_text, context, has_active_riddle=bool(current_riddle)
+        )
+        if semantic_is_command and semantic_intent:
+            return semantic_intent, semantic_is_command, semantic_topic, None, semantic_text
+
     intent, is_command, topic = router.classify(
         text, context, has_active_riddle=bool(current_riddle)
     )
@@ -2141,6 +2170,12 @@ def _classify_message(text, command_text, context):
         )
         if alt_is_command and alt_intent is not None:
             return alt_intent, alt_is_command, alt_topic, None, command_text
+
+    # Semantic fallback is deliberately conservative: it may recover a clear,
+    # present-tense application-launch request, but cannot override existing routes.
+    if intent is None:
+        if semantic_frame.get("suggested_intent") == "app_launch":
+            return "app_launch", True, "apps", None, semantic_text
     return intent, is_command, topic, None, text
 
 
@@ -2155,8 +2190,25 @@ def _execute_classified_command(intent, is_command, text, raw_result):
     return dialogue.wrap_command_response(intent, raw_result, text)
 
 
+
+def _describe_multi_action_request(text):
+    frame = semantic_engine.interpret(text)
+    actions = frame.get("actions", [])
+    if not actions:
+        return "I can tell you asked for multiple actions, but I couldn't separate them reliably."
+    descriptions = []
+    for item in actions:
+        action = item.get("action", "action")
+        target = item.get("target")
+        descriptions.append(f"{action}" + (f" {target}" if target else ""))
+    return (
+        "I understood this as multiple steps: " + "; then ".join(descriptions)
+        + ". I haven't run them yet because multi-step execution needs its own validation."
+    )
+
 def _generate_message_reply(intent, text, context):
     handlers = {
+        "semantic_multi_action": lambda: _describe_multi_action_request(text),
         "chat_greeting": lambda: dialogue.handle_greeting(text),
         "chat_goodbye": dialogue.handle_goodbye,
         "chat_ack": lambda: dialogue.handle_acknowledgement(text, context),
@@ -2203,13 +2255,16 @@ def process_message(message):
 
     text, command_text, productivity_reply, lookup_result = _prepare_message(raw_text)
     context = memory_mgr.get_recent_context_summary()
+    command_succeeded = False
     if productivity_reply is not None:
         reply = dialogue.wrap_command_response("productivity", productivity_reply, text)
         intent, is_command, topic = "productivity", True, "productivity"
         raw_result = None
+        command_succeeded = True
     elif lookup_result is not None:
         reply, intent = lookup_result
         is_command, topic, raw_result = True, "lookup", None
+        command_succeeded = True
     else:
         intent, is_command, topic, raw_result, text = _classify_message(
             text, command_text, context
@@ -2219,10 +2274,12 @@ def process_message(message):
     print(f"[ROUTE] mood={dialogue.current_mood} | intent={intent} | cmd={is_command} | topic={topic}")
     if reply is None:
         reply = _execute_classified_command(intent, is_command, text, raw_result)
+        command_succeeded = bool(is_command and reply is not None)
     if reply is None:
         reply = _generate_message_reply(intent, text, context)
 
     _record_message_turn(text, reply, intent, topic, is_command)
+    semantic_engine.observe_turn(text, intent=intent, executed=command_succeeded)
     return reply
 
 

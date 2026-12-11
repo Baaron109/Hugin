@@ -38,8 +38,9 @@ Hugin combines desktop automation, productivity tools, quick lookups, conversati
 - **Filesystem Tools:** Search for files and folders and generate directory summaries.
 - **Math Evaluator:** Safe AST-based mathematical expression calculator.
 
-### Conversation & Memory (`dialogue_engine.py`, `memory_manager.py`, `intent_router.py`)
+### Conversation, Memory & Semantic Understanding (`dialogue_engine.py`, `memory_manager.py`, `intent_router.py`, `semantic/`)
 - **Intent & Typo Handling:** Fuzzy matching, contraction expansion, and typo correction paired with RiveScript (`brain/*.rive`) rules.
+- **Offline Semantic Brain (`semantic/`):** A data-driven concept graph and deterministic semantic-frame parser identify known entities, actions, speech acts, negation, tense, and clear verb-led multi-action clauses. The semantic engine maintains a small session-local entity/action context to resolve simple follow-ups ("open it") and corrections ("no, I meant Chrome"). It can infer possible goals from explicitly directed graph relationships, but never executes inferred goals. The backend still uses the existing router for ordinary commands; multi-action requests are recognised and described but are not executed until a separately validated sequence executor exists. No LLM, model download, or network request is required. It also includes an **adaptive learner** (`semantic/adaptive_learner.py`) that counts repeated successful phrase-to-intent patterns and within-session intent transitions. It stores only SHA-256 phrase fingerprints and intent counts in `data/semantic_learning.json`, not raw utterances. Hints require at least three observations and 80% agreement; transition hints explicitly require confirmation and never trigger actions. Failed/unconfirmed turns are not learned. Learning is bounded, local, resettable through `AdaptiveLearner.reset()`, and failures to save cannot interrupt command handling.
 - **Flexible Phrasing:** Commands work however you word them (`phrasing.py`): polite wrappers ("could you please...", "I want you to...", "...for me"), filler words ("my", "the", "some"), and common command typos ("set a timre", "pasue music") all work. It is not full proof since it does not rely on an LLM so it cannot answer any type of question or action yet.
 - **Dynamic Moods & Quirk Engine:** Time-of-day moods (morning, lunch, night), conversational mood shifts, and topic callbacks.
 - **Persistent Memory:** Remembers the user's name, custom creature wake names, locations, preferences, and recent conversations in local JSON files.
@@ -53,6 +54,12 @@ Desktop-Observer/
 ├── Observer.ahk          # AutoHotkey v2 GDI+ creature overlay, UI panel, and backend launcher
 ├── backend.py            # Local Python HTTP server (127.0.0.1:8765) and core command router
 ├── intent_router.py      # Contraction expansion, typo correction, and fuzzy intent classification
+├── semantic/             # Offline concept graph, frame parser, and semantic interpretation
+│   ├── semantic_engine.py
+│   ├── adaptive_learner.py
+│   ├── frame_parser.py
+│   ├── concept_graph.py
+│   └── knowledge/         # Editable concepts and relationships (JSON)
 ├── phrasing.py           # Strips polite/filler wording and fixes command typos before commands are matched
 ├── dialogue_engine.py    # Mood tracking, idle chatter, callbacks, and response tone styling
 ├── memory_manager.py     # Persistent JSON storage for user facts, preferences, and chat history
@@ -63,8 +70,9 @@ Desktop-Observer/
 │   ├── filesystem.py     # Safe file/folder search and directory summarization
 │   └── windows.py        # Win32 window enumeration and minimization
 ├── brain/                # RiveScript dialogue, command, and math pattern files
-└── data/                 # Local runtime JSON storage (memory, state, reminders)
-├── test/                 # Developer tests for script changes (unnecessary for general use)
+├── data/                 # Local runtime JSON storage (memory, state, reminders)
+├── tests/                # Backend, intent-routing, productivity, and filesystem tests
+└── semantic/tests/       # Semantic engine and persisted-data validation tests
 ```
 
 ---
@@ -72,7 +80,7 @@ Desktop-Observer/
 ## Requirements
 
 - **OS:** Windows 10 or Windows 11
-- **Python:** Python 3.x (supports an optional local `venv\` in the project root)
+- **Python:** Python 3.10 or newer (supports an optional local `venv\` in the project root)
 - **AutoHotkey:** AutoHotkey v2.0
 - **Network:** Internet connection for weather, news, Wikipedia, currency rates, dictionary, and translation features (core desktop actions, reminders, and unit conversions work offline)
 
@@ -81,10 +89,17 @@ Desktop-Observer/
 ## Installation & Usage
 
 **1. Clone the repository and install Python dependencies:**
+
+From the `Desktop-Observer` project folder, run:
 ```bash
-pip install requests rivescript rapidfuzz winsdk
+python -m pip install -r requirements.txt
 ```
-*(`winsdk` is optional: it enables exact play/pause/skip and "what's playing" for Spotify and other players. Without it the assistant falls back to the global play/pause media key.)*
+
+The Python backend checks its required third-party packages before startup. If any are missing, Hugin displays a clear error listing the packages and the installation command, then exits without attempting to run with an incomplete environment. The check does not install packages or change your Python environment automatically.
+
+*(`winsdk` is optional: install it with `pip install winsdk` to enable exact play/pause/skip and "what's playing" for Spotify and other players. Without it the assistant falls back to the global play/pause media key.)*
+
+**Developer tests:** Install the test runner with `pip install pytest`, then run `python -m pytest` from the project directory. The test suite does not require the optional Windows media-session package.
 
 **2. Optional environment configuration:**
 - `CREATURE_TRANSLATE_EMAIL`: Set to a valid email address to increase the free MyMemory daily translation quota from 5,000 to 50,000 characters/day.
@@ -98,7 +113,7 @@ Run `Observer.ahk` using AutoHotkey v2. It automatically starts `backend.py` in 
 - Resolution-independent interface positioning and DPI scaling refinements.
 - Improved multi-monitor support.
 - Expanded personality, idle behaviors, and conversational interactions.
-- Enhanced memory and contextual awareness.
+- Expand semantic coverage and reference resolution; add a per-step validated multi-command executor before enabling compound-action execution.
 - Additional desktop automation capabilities.
 - Performance optimization and stability improvements.
 

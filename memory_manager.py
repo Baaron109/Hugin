@@ -1,5 +1,7 @@
 import json
 import re
+import os
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -10,12 +12,22 @@ def _now_iso() -> str:
 
 
 def _parse_iso(ts: str) -> datetime | None:
-    if not ts:
+    if not isinstance(ts, str) or not ts:
         return None
     try:
         return datetime.fromisoformat(ts)
     except ValueError:
         return None
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    """Read an integer from persisted state without trusting its contents."""
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 class MemoryManager:
@@ -30,8 +42,8 @@ class MemoryManager:
     MAX_CALLBACKS = 20
 
     def __init__(self, data_dir: Path, lock: threading.RLock):
-        self.data_dir = Path(data_dir)
-        self.data_dir.mkdir(exist_ok=True)
+        self.data_dir = Path(data_dir).expanduser()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
         self.lock = lock
 
         self.memory_file = self.data_dir / "creature_memory.json"
@@ -71,11 +83,29 @@ class MemoryManager:
             return dict(default)
 
     def _atomic_save_json(self, path: Path, payload: dict) -> None:
+        """Write JSON through a same-directory temporary file and atomic replace."""
         with self.lock:
-            tmp = path.with_suffix(".json.tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=4, ensure_ascii=False)
-            tmp.replace(path)
+            temporary_name = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=path.parent,
+                    prefix=f".{path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as stream:
+                    temporary_name = stream.name
+                    json.dump(payload, stream, indent=4, ensure_ascii=False)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary_name, path)
+            finally:
+                if temporary_name and os.path.exists(temporary_name):
+                    try:
+                        os.unlink(temporary_name)
+                    except OSError:
+                        pass
 
     def _default_memory(self) -> dict:
         return {
@@ -196,8 +226,8 @@ class MemoryManager:
 
         state = {
             "mood": mood,
-            "mood_intensity": int(loaded.get("mood_intensity", 0)),
-            "turns_since_mood_shift": int(loaded.get("turns_since_mood_shift", 0)),
+            "mood_intensity": _safe_int(loaded.get("mood_intensity")),
+            "turns_since_mood_shift": _safe_int(loaded.get("turns_since_mood_shift")),
             "personality": personality,
             "idle_config": idle_cfg,
             "interaction_stats": stats

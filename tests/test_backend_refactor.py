@@ -142,6 +142,20 @@ class BackendRefactorTests(unittest.TestCase):
             shortcuts = list(backend._start_menu_shortcuts())
         self.assertEqual(shortcuts,[("App", os.path.join("root", "App.lnk")),("Site", os.path.join("root", "Site.url")),] * 2)
 
+    def test_semantic_fallback_recovers_indirect_app_launch_request(self):
+        with patch.object(backend.router, "classify", return_value=(None, False, None)):
+            result = backend._classify_message(
+                "Could you get Chrome up?", "Could you get Chrome up?", {}
+            )
+        self.assertEqual(result[:3], ("app_launch", True, "apps"))
+
+    def test_semantic_fallback_does_not_override_negated_or_advisory_language(self):
+        with patch.object(backend.router, "classify", return_value=(None, False, None)):
+            negated = backend._classify_message("Don't open Chrome", "Don't open Chrome", {})
+            advisory = backend._classify_message("Should I open Chrome?", "Should I open Chrome?", {})
+        self.assertIsNone(negated[0])
+        self.assertIsNone(advisory[0])
+
     def test_process_message_special_messages_keep_early_return(self):
         with patch.object(backend, "get_weather", return_value="weather") as weather:
             self.assertEqual(backend.process_message("__WEATHER__"), "weather")

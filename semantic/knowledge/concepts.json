@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "concepts": [
+    {"id": "music", "label": "music", "type": "media", "aliases": ["song", "songs", "tunes", "track", "tracks", "audio"]},
+    {"id": "media_playback", "label": "media playback", "type": "action", "aliases": ["listening", "playback"]},
+    {"id": "relaxation", "label": "relaxation", "type": "mood", "aliases": ["relaxing", "relaxed", "calming", "calm", "chill"]},
+    {"id": "focus", "label": "focus", "type": "goal", "aliases": ["concentrate", "concentration", "get work done", "working"]},
+    {"id": "browser", "label": "web browser", "type": "application", "aliases": ["browser", "web browser", "internet browser"]},
+    {"id": "chrome", "label": "Google Chrome", "type": "application", "aliases": ["chrome", "google chrome"]},
+    {"id": "firefox", "label": "Mozilla Firefox", "type": "application", "aliases": ["firefox", "mozilla firefox"]},
+    {"id": "edge", "label": "Microsoft Edge", "type": "application", "aliases": ["edge", "microsoft edge"]},
+    {"id": "spotify", "label": "Spotify", "type": "application", "aliases": ["spotify"]},
+    {"id": "vscode", "label": "Visual Studio Code", "type": "application", "aliases": ["vscode", "vs code", "visual studio code", "code editor"]},
+    {"id": "notepad", "label": "Notepad", "type": "application", "aliases": ["notepad"]},
+    {"id": "calculator", "label": "Calculator", "type": "application", "aliases": ["calculator"]},
+    {"id": "youtube", "label": "YouTube", "type": "service", "aliases": ["youtube"]},
+    {"id": "weather", "label": "weather", "type": "topic", "aliases": ["forecast", "temperature", "rain", "sunshine"]},
+    {"id": "timer", "label": "timer", "type": "productivity", "aliases": ["countdown", "pomodoro"]},
+    {"id": "windows", "label": "windows", "type": "desktop_entity", "aliases": ["window", "windows", "open windows"]}
+  ],
+  "relationships": [
+    {"source": "music", "relation": "uses", "target": "media_playback"},
+    {"source": "relaxation", "relation": "may_be_supported_by", "target": "music"},
+    {"source": "focus", "relation": "may_use", "target": "timer"},
+    {"source": "spotify", "relation": "is_a", "target": "application"},
+    {"source": "chrome", "relation": "is_a", "target": "browser"},
+    {"source": "firefox", "relation": "is_a", "target": "browser"},
+    {"source": "edge", "relation": "is_a", "target": "browser"},
+    {"source": "vscode", "relation": "supports", "target": "focus"}
+  ]
+}
