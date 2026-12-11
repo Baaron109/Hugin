@@ -394,46 +394,53 @@ def is_name_update_request(message):
     return any(pattern.match(text) for pattern in NAME_UPDATE_PATTERNS)
 
 
-def extract_name_request(message):
-    text = _normalise(message)
-    for pattern in NAME_UPDATE_PATTERNS:
+def _first_pattern_match(patterns, text):
+    for pattern in patterns:
         match = pattern.match(text)
-        if not match:
-            continue
-
-        raw = match.group(1)
-        first = re.split(
-            r"\s*[,;!?]\s*|\s+(?:and|but|so|because|since)\s+", raw, maxsplit=1, flags=re.I
-        )[0]
-        remainder = raw[len(first):]
-
-        candidate = _NAME_TRAILERS.sub("", first)
-        candidate = clean_value(candidate, 40)
-        if not candidate or re.search(r"\bor\b", candidate, re.I):
-            return "", ""
-
-        if candidate.casefold() in HONORIFICS:
-            return "", HONORIFICS[candidate.casefold()]
-
-        if not _NAME_VALID.match(candidate) or candidate.casefold() in _NAME_REJECT:
-            return "", ""
-
-        name = candidate.title() if candidate.islower() or candidate.isupper() else candidate
-
-        honorific = ""
-        extra = re.search(rf"\b({HONORIFIC_REGEX})\b", remainder, re.I)
-        if extra:
-            honorific = HONORIFICS[extra.group(1).casefold()]
-        return name, honorific
-
-    return "", ""
+        if match:
+            return match
+    return None
 
 
-def update_name_from_message(message):
-    name, honorific = extract_name_request(message)
-    if not name and not honorific:
-        return "I didn't catch that. Try 'My name is Alex' or 'Call me sir'."
+def _split_name_candidate(raw):
+    """Split 'Alex, sir' into the candidate name and whatever follows it."""
+    first = re.split(
+        r"\s*[,;!?]\s*|\s+(?:and|but|so|because|since)\s+", raw, maxsplit=1, flags=re.I
+    )[0]
+    candidate = clean_value(_NAME_TRAILERS.sub("", first), 40)
+    return candidate, raw[len(first):]
 
+
+def _is_valid_name(candidate):
+    return bool(_NAME_VALID.match(candidate)) and candidate.casefold() not in _NAME_REJECT
+
+
+def _display_name(candidate):
+    return candidate.title() if candidate.islower() or candidate.isupper() else candidate
+
+
+def _honorific_in(text):
+    found = re.search(rf"\b({HONORIFIC_REGEX})\b", text, re.I)
+    return HONORIFICS[found.group(1).casefold()] if found else ""
+
+
+def extract_name_request(message):
+    match = _first_pattern_match(NAME_UPDATE_PATTERNS, _normalise(message))
+    if not match:
+        return "", ""
+
+    candidate, remainder = _split_name_candidate(match.group(1))
+    if not candidate or re.search(r"\bor\b", candidate, re.I):
+        return "", ""
+    if candidate.casefold() in HONORIFICS:
+        return "", HONORIFICS[candidate.casefold()]
+    if not _is_valid_name(candidate):
+        return "", ""
+    return _display_name(candidate), _honorific_in(remainder)
+
+
+def _save_name_profile(name, honorific):
+    """Store whichever parts were given and return the previously saved name."""
     with PROCESS_LOCK:
         prof = memory_mgr.memory["user_profile"]
         previous = prof.get("preferred_name", "")
@@ -442,17 +449,29 @@ def update_name_from_message(message):
         if honorific:
             prof["honorific"] = honorific
         memory_mgr.save_memory()
+    return previous
 
+
+def _name_saved_reply(name, honorific, previous):
     if name and honorific:
         return (
             f"Pleasure to meet you, {name}. I'll call you {name}, "
             f"and {honorific} when the occasion calls for it."
         )
-    if name:
-        if previous and previous.casefold() != name.casefold():
-            return f"Understood, I'll call you {name} from now on."
-        return f"Nice to meet you, {name}! I'll remember that."
-    return f"Of course. I'll address you as {honorific}."
+    if not name:
+        return f"Of course. I'll address you as {honorific}."
+    if previous and previous.casefold() != name.casefold():
+        return f"Understood, I'll call you {name} from now on."
+    return f"Nice to meet you, {name}! I'll remember that."
+
+
+def update_name_from_message(message):
+    name, honorific = extract_name_request(message)
+    if not name and not honorific:
+        return "I didn't catch that. Try 'My name is Alex' or 'Call me sir'."
+
+    previous = _save_name_profile(name, honorific)
+    return _name_saved_reply(name, honorific, previous)
 
 
 def get_saved_name():
@@ -470,14 +489,17 @@ def get_saved_name():
     return "I don't have your name saved yet. Tell me with 'My name is ...' or 'Call me ...'."
 
 
-def clear_saved_name(message=""):
+def _clear_targets(message):
+    """Decide what to forget. A bare request clears both; naming one part clears only that part."""
     text = _normalise(message).casefold()
     mentions_honorific = bool(re.search(rf"\b(?:{HONORIFIC_REGEX})\b", text))
     mentions_name = bool(re.search(r"\bname\b", text))
+    return (not mentions_honorific or mentions_name,
+            not mentions_name or mentions_honorific)
 
-    clear_name = not mentions_honorific or mentions_name
-    clear_honorific = not mentions_name or mentions_honorific
 
+def _clear_name_profile(clear_name, clear_honorific):
+    """Blank the chosen fields and report whether each one had a value."""
     with PROCESS_LOCK:
         prof = memory_mgr.memory["user_profile"]
         had_name = bool(prof.get("preferred_name"))
@@ -487,6 +509,12 @@ def clear_saved_name(message=""):
         if clear_honorific:
             prof["honorific"] = ""
         memory_mgr.save_memory()
+    return had_name, had_honorific
+
+
+def clear_saved_name(message=""):
+    clear_name, clear_honorific = _clear_targets(message)
+    had_name, had_honorific = _clear_name_profile(clear_name, clear_honorific)
 
     cleared = []
     if clear_name and had_name:
@@ -522,12 +550,14 @@ def append_address(text, address):
     return f"{body}, {address}{ending or '.'}"
 
 
-def personalize_reply(reply):
+def _is_short_single_sentence(reply):
     if not isinstance(reply, str) or "\n" in reply or len(reply) > 80:
-        return reply
-    if not re.search(r"[.!?]$", reply.strip()) or len(re.findall(r"[.!?]", reply)) > 1:
-        return reply
-    if random.random() >= ADDRESS_CHANCE:
+        return False
+    return bool(re.search(r"[.!?]$", reply.strip())) and len(re.findall(r"[.!?]", reply)) <= 1
+
+
+def personalize_reply(reply):
+    if not _is_short_single_sentence(reply) or random.random() >= ADDRESS_CHANCE:
         return reply
 
     address = address_user()
@@ -1500,15 +1530,13 @@ def _calc_evaluate(node, funcs):
     raise CalcError("Unsupported expression")
 
 
-def _calc_format(value):
-    if isinstance(value, bool):
-        raise CalcError("Unsupported expression")
-    if isinstance(value, complex):
-        raise CalcError("That doesn't have a real-number answer.")
-    if isinstance(value, int):
-        if abs(value).bit_length() > 100:  # roughly 30+ digits: show scientific notation
-            return format(Decimal(value), ".10e")
-        return str(value)
+def _calc_format_int(value):
+    if abs(value).bit_length() > 100:  # roughly 30+ digits: show scientific notation
+        return format(Decimal(value), ".10e")
+    return str(value)
+
+
+def _calc_format_float(value):
     if math.isnan(value) or math.isinf(value):
         raise CalcError("That doesn't have a usable answer.")
     value = float(f"{value:.12g}")  # trims floating point noise: 0.1 + 0.2 -> 0.3
@@ -1517,28 +1545,52 @@ def _calc_format(value):
     return repr(value)
 
 
+def _calc_format(value):
+    if isinstance(value, bool):
+        raise CalcError("Unsupported expression")
+    if isinstance(value, complex):
+        raise CalcError("That doesn't have a real-number answer.")
+    if isinstance(value, int):
+        return _calc_format_int(value)
+    return _calc_format_float(value)
+
+
+# Checked in order, mirroring the except-clause order they replace.
+_CALC_ERROR_MESSAGES = (
+    (ZeroDivisionError, "I can't divide by zero."),
+    (OverflowError, "That number is too big for me to work with."),
+    (ValueError, "That's outside what that function can handle (for example, the square root of a negative number)."),
+)
+_CALC_FALLBACK_MESSAGE = (
+    "I couldn't calculate that. Try something like '2 ^ 8', 'sin 30 degrees', "
+    "'sqrt 144' or 'round 3.14159 to 2 decimals'."
+)
+
+
+def _calc_error_message(error):
+    if isinstance(error, CalcError):
+        return str(error)
+    for error_type, message in _CALC_ERROR_MESSAGES:
+        if isinstance(error, error_type):
+            return message
+    return _CALC_FALLBACK_MESSAGE
+
+
+def _calc_unit_suffix(body, radians_mode):
+    """Make inverse trig answers unambiguous, since degrees are the default."""
+    if isinstance(body, ast.Call) and isinstance(body.func, ast.Name) and body.func.id in _CALC_INVERSE_TRIG:
+        return " radians" if radians_mode else " degrees"
+    return ""
+
+
 def calculate(expression):
     try:
         expr, radians_mode = _calc_prepare(expression)
         tree = ast.parse(expr, mode="eval")
         result = _calc_format(_calc_evaluate(tree, _calc_functions(radians_mode)))
-
-        # Make inverse trig answers unambiguous, since degrees are the default.
-        body = tree.body
-        if isinstance(body, ast.Call) and isinstance(body.func, ast.Name) and body.func.id in _CALC_INVERSE_TRIG:
-            result += " radians" if radians_mode else " degrees"
-        return result
-    except CalcError as error:
-        return str(error)
-    except ZeroDivisionError:
-        return "I can't divide by zero."
-    except OverflowError:
-        return "That number is too big for me to work with."
-    except ValueError:
-        return "That's outside what that function can handle (for example, the square root of a negative number)."
-    except Exception:
-        return ("I couldn't calculate that. Try something like '2 ^ 8', 'sin 30 degrees', "
-                "'sqrt 144' or 'round 3.14159 to 2 decimals'.")
+        return result + _calc_unit_suffix(tree.body, radians_mode)
+    except Exception as error:  # every failure is turned into a message that is safe to show
+        return _calc_error_message(error)
 
 
 def morning_briefing():
@@ -1610,25 +1662,40 @@ def _prepare_search_directories(directories, current_depth, max_depth):
             if not directory.startswith(".") and directory.casefold() not in IGNORED_DIRS]
 
 
-def _match_search_entries(root, directories, files, target_lower):
-    partial_folder = None
-    partial_file = None
+def _scan_directories(root, directories, target_lower):
+    """Return (exact match, first partial match) among the directory names."""
+    partial = None
     for directory in directories:
         lowered = directory.casefold()
         path = os.path.join(root, directory)
         if lowered == target_lower:
-            return (path, "folder"), partial_folder, partial_file
-        if partial_folder is None and target_lower in lowered:
-            partial_folder = path
+            return path, partial
+        if partial is None and target_lower in lowered:
+            partial = path
+    return None, partial
 
+
+def _scan_files(root, files, target_lower):
+    """Return (exact match, first partial match) among the file names."""
+    partial = None
     for filename in files:
         lowered = filename.casefold()
-        stem_lower = Path(filename).stem.casefold()
         path = os.path.join(root, filename)
-        if lowered == target_lower or stem_lower == target_lower:
-            return (path, "file"), partial_folder, partial_file
-        if partial_file is None and target_lower in lowered:
-            partial_file = path
+        if lowered == target_lower or Path(filename).stem.casefold() == target_lower:
+            return path, partial
+        if partial is None and target_lower in lowered:
+            partial = path
+    return None, partial
+
+
+def _match_search_entries(root, directories, files, target_lower):
+    exact_folder, partial_folder = _scan_directories(root, directories, target_lower)
+    if exact_folder:
+        return (exact_folder, "folder"), partial_folder, None
+
+    exact_file, partial_file = _scan_files(root, files, target_lower)
+    if exact_file:
+        return (exact_file, "file"), partial_folder, partial_file
     return None, partial_folder, partial_file
 
 
@@ -2021,42 +2088,53 @@ def _yt_find_exact_video_id(items, title):
     return None
 
 
+def _yt_warn_missing_key():
+    global _yt_warned_no_key
+    if _yt_warned_no_key:
+        return
+    _yt_warned_no_key = True
+    print(f"[YOUTUBE] No API key found. Put one in {YT_KEY_FILE} to enable music detection by category.", flush=True)
+
+
+def _yt_fetch_category(title, key):
+    """Search for the exact title, then read that video's category. None if it can't be matched."""
+    found = _yt_get("search", {"part": "snippet", "q": title, "type": "video", "maxResults": 5, "key": key})
+
+    video_id = _yt_find_exact_video_id(found.get("items", []), title)
+    if not video_id:
+        print(f"[YOUTUBE] No exact title match for {title!r}", flush=True)
+        return None
+
+    items = _yt_get("videos", {"part": "snippet", "id": video_id, "key": key}).get("items", [])
+    if not items:
+        return None
+
+    category = items[0].get("snippet", {}).get("categoryId")
+    return "music" if category == YT_MUSIC_CATEGORY_ID else "other"
+
+
+def _yt_note_http_error(error):
+    global _yt_quota_until
+    status = error.response.status_code if error.response is not None else 0
+    print(f"[YOUTUBE] API error {status}", flush=True)
+    if status in (403, 429):                 # quota used up, bad key or rate limit
+        _yt_quota_until = time.time() + 3600
+
+
 def _yt_lookup(title):
     """Returns 'music', 'other', or None if it could not be worked out."""
-    global _yt_quota_until, _yt_warned_no_key
-
     key = _yt_api_key()
     if not key:
-        if not _yt_warned_no_key:
-            _yt_warned_no_key = True
-            print(f"[YOUTUBE] No API key found. Put one in {YT_KEY_FILE} to enable music detection by category.", flush=True)
+        _yt_warn_missing_key()
         return None
 
     try:
-        found = _yt_get("search", {"part": "snippet", "q": title, "type": "video", "maxResults": 5, "key": key})
-
-        video_id = _yt_find_exact_video_id(found.get("items", []), title)
-        if not video_id:
-            print(f"[YOUTUBE] No exact title match for {title!r}", flush=True)
-            return None
-
-        vids = _yt_get("videos", {"part": "snippet", "id": video_id, "key": key})
-        items = vids.get("items", [])
-        if not items:
-            return None
-
-        category = items[0].get("snippet", {}).get("categoryId")
-        return "music" if category == YT_MUSIC_CATEGORY_ID else "other"
-
+        return _yt_fetch_category(title, key)
     except requests.HTTPError as error:
-        status = error.response.status_code if error.response is not None else 0
-        print(f"[YOUTUBE] API error {status}", flush=True)
-        if status in (403, 429):                 # quota used up, bad key or rate limit
-            _yt_quota_until = time.time() + 3600
-        return None
+        _yt_note_http_error(error)
     except (requests.RequestException, ValueError, KeyError) as error:
         print(f"[YOUTUBE] Lookup failed: {error}", flush=True)
-        return None
+    return None
 
 
 def _yt_worker(title, key_norm):

@@ -289,5 +289,261 @@ class BackendRefactorTests(unittest.TestCase):
         filesystem.assert_not_called()
 
 
+def _profile_memory(**profile):
+    memory = Mock()
+    memory.memory = {"user_profile": dict(profile)}
+    return memory
+
+
+class NameHandlingTests(unittest.TestCase):
+    def test_extract_name_request_names_and_honorifics(self):
+        cases = {
+            "My name is alex": ("Alex", ""),
+            "My name is McDonald": ("McDonald", ""),
+            "my name is JOHN from now on": ("John", ""),
+            "my name is alex because i said so": ("Alex", ""),
+            "call me sir": ("", "sir"),
+            "call me ma'am": ("", "madam"),
+            "Call me Alex, sir": ("Alex", "sir"),
+            "I go by Sam but sir is fine": ("Sam", "sir"),
+            "hey, please call me Dr Who and madam": ("Dr Who", "madam"),
+        }
+        for message, expected in cases.items():
+            with self.subTest(message=message):
+                self.assertEqual(backend.extract_name_request(message), expected)
+
+    def test_extract_name_request_rejects_invalid_requests(self):
+        for message in ("hello", "call me the boss", "my name is 42",
+                        "my name is nothing", "my name is Alex or Bob"):
+            with self.subTest(message=message):
+                self.assertEqual(backend.extract_name_request(message), ("", ""))
+
+    def test_update_name_replies_and_persistence(self):
+        self.assertEqual(
+            backend.update_name_from_message("hello"),
+            "I didn't catch that. Try 'My name is Alex' or 'Call me sir'."
+        )
+        memory = _profile_memory()
+        with patch.object(backend, "memory_mgr", memory):
+            self.assertEqual(
+                backend.update_name_from_message("Call me Alex, sir"),
+                "Pleasure to meet you, Alex. I'll call you Alex, and sir when the occasion calls for it."
+            )
+            self.assertEqual(memory.memory["user_profile"],
+                             {"preferred_name": "Alex", "honorific": "sir"})
+            self.assertEqual(backend.update_name_from_message("my name is alex"),
+                             "Nice to meet you, Alex! I'll remember that.")
+            self.assertEqual(backend.update_name_from_message("my name is Sam"),
+                             "Understood, I'll call you Sam from now on.")
+            self.assertEqual(backend.update_name_from_message("call me ma'am"),
+                             "Of course. I'll address you as madam.")
+        self.assertEqual(memory.memory["user_profile"],
+                         {"preferred_name": "Sam", "honorific": "madam"})
+        self.assertEqual(memory.save_memory.call_count, 4)
+
+    def test_update_name_first_save_is_not_a_rename(self):
+        memory = _profile_memory()
+        with patch.object(backend, "memory_mgr", memory):
+            self.assertEqual(backend.update_name_from_message("my name is Sam"),
+                             "Nice to meet you, Sam! I'll remember that.")
+
+    def test_clear_saved_name_targets_and_replies(self):
+        cases = [
+            ("", {"preferred_name": "", "honorific": ""},
+             "I've forgotten your name and your form of address."),
+            ("forget my name", {"preferred_name": "", "honorific": "sir"},
+             "I've forgotten your name."),
+            ("stop calling me sir", {"preferred_name": "Alex", "honorific": ""},
+             "I've forgotten your form of address."),
+            ("forget my name sir", {"preferred_name": "", "honorific": ""},
+             "I've forgotten your name and your form of address."),
+        ]
+        for message, expected_profile, expected_reply in cases:
+            with self.subTest(message=message):
+                memory = _profile_memory(preferred_name="Alex", honorific="sir")
+                with patch.object(backend, "memory_mgr", memory):
+                    self.assertEqual(backend.clear_saved_name(message), expected_reply)
+                self.assertEqual(memory.memory["user_profile"], expected_profile)
+                memory.save_memory.assert_called_once_with()
+
+    def test_clear_saved_name_with_nothing_saved(self):
+        memory = _profile_memory()
+        with patch.object(backend, "memory_mgr", memory):
+            self.assertEqual(backend.clear_saved_name("forget my name"),
+                             "I didn't have that saved, so there's nothing to clear.")
+        memory.save_memory.assert_called_once_with()
+
+    def test_personalize_reply_guards_return_reply_unchanged(self):
+        with patch.object(backend.random, "random", return_value=0.0), \
+             patch.object(backend, "address_user", return_value="Alex") as address:
+            for reply in (None, 42, "Line one.\nLine two.", "x" * 81 + ".",
+                          "No punctuation", "Two. Sentences.", ""):
+                with self.subTest(reply=reply):
+                    self.assertEqual(backend.personalize_reply(reply), reply)
+            address.assert_not_called()
+
+    def test_personalize_reply_chance_and_address_rules(self):
+        with patch.object(backend.random, "random", return_value=backend.ADDRESS_CHANCE), \
+             patch.object(backend, "address_user", return_value="Alex") as address:
+            self.assertEqual(backend.personalize_reply("Done."), "Done.")
+            address.assert_not_called()
+        with patch.object(backend.random, "random", return_value=0.0):
+            with patch.object(backend, "address_user", return_value="Alex"):
+                self.assertEqual(backend.personalize_reply("Done."), "Done, Alex.")
+                self.assertEqual(backend.personalize_reply("Is it done?"), "Is it done, Alex?")
+                self.assertEqual(backend.personalize_reply("Thanks, alex."), "Thanks, alex.")
+            with patch.object(backend, "address_user", return_value=""):
+                self.assertEqual(backend.personalize_reply("Done."), "Done.")
+
+
+class CalculatorFormattingTests(unittest.TestCase):
+    def test_format_integers_and_scientific_threshold(self):
+        self.assertEqual(backend._calc_format(2 ** 99), "633825300114114700748351602688")
+        self.assertEqual(backend._calc_format(2 ** 100), "1.2676506002e+30")
+        self.assertEqual(backend._calc_format(-2 ** 100), "-1.2676506002e+30")
+
+    def test_format_floats_trim_noise_and_whole_numbers(self):
+        self.assertEqual(backend._calc_format(0.1 + 0.2), "0.3")
+        self.assertEqual(backend._calc_format(1e14), "100000000000000")
+        self.assertEqual(backend._calc_format(1e15), "1000000000000000.0")
+        self.assertEqual(backend._calc_format(-0.0), "0")
+        self.assertEqual(backend._calc_format(123456789.123456789), "123456789.123")
+
+    def test_format_rejects_unsupported_values(self):
+        for value, message in ((True, "Unsupported expression"),
+                               (1j, "That doesn't have a real-number answer."),
+                               (float("nan"), "That doesn't have a usable answer."),
+                               (float("inf"), "That doesn't have a usable answer.")):
+            with self.subTest(value=value):
+                with self.assertRaises(backend.CalcError) as caught:
+                    backend._calc_format(value)
+                self.assertEqual(str(caught.exception), message)
+
+    def test_calculate_results_and_inverse_trig_units(self):
+        cases = {
+            "2 ^ 8": "256",
+            "10/4": "2.5",
+            "10/2": "5",
+            "round 2.5": "3",
+            "sin 30 degrees": "0.5",
+            "asin(1)": "90 degrees",
+            "asin 1 radians": "1.57079632679 radians",
+            "10**400": "1.0000000000e+400",
+        }
+        for expression, expected in cases.items():
+            with self.subTest(expression=expression):
+                self.assertEqual(backend.calculate(expression), expected)
+
+    def test_calculate_maps_each_failure_to_its_message(self):
+        fallback = ("I couldn't calculate that. Try something like '2 ^ 8', 'sin 30 degrees', "
+                    "'sqrt 144' or 'round 3.14159 to 2 decimals'.")
+        cases = {
+            "1/0": "I can't divide by zero.",
+            "9**9**9": "That number would be too big for me to work out.",
+            "factorial(2000)": "I only do factorials up to 1000.",
+            "()": "Unsupported expression",
+            "hello": "I don't know what 'hello' means in a calculation.",
+            "1.5e300*1e300": "That doesn't have a usable answer.",
+            "sqrt(-1)": "That's outside what that function can handle "
+                        "(for example, the square root of a negative number).",
+            "(1": fallback,
+            "1+": fallback,
+        }
+        for expression, expected in cases.items():
+            with self.subTest(expression=expression):
+                self.assertEqual(backend.calculate(expression), expected)
+
+    def test_calculate_overflow_message(self):
+        with patch.object(backend, "_calc_evaluate", side_effect=OverflowError):
+            self.assertEqual(backend.calculate("1+1"),
+                             "That number is too big for me to work with.")
+
+
+class SearchEntryMatchingTests(unittest.TestCase):
+    def test_exact_folder_wins_before_files_are_scanned(self):
+        result = backend._match_search_entries("/r", ["Docs archive", "Docs"], ["docs.txt"], "docs")
+        self.assertEqual(result, ((os.path.join("/r", "Docs"), "folder"),
+                                  os.path.join("/r", "Docs archive"), None))
+
+    def test_exact_file_matches_full_name_or_stem(self):
+        by_stem = backend._match_search_entries("/r", [], ["x.md", "Notes.md"], "notes")
+        self.assertEqual(by_stem[0], (os.path.join("/r", "Notes.md"), "file"))
+        by_name = backend._match_search_entries("/r", [], ["a.txt", "A.TXT"], "a.txt")
+        self.assertEqual(by_name[0], (os.path.join("/r", "a.txt"), "file"))
+
+    def test_exact_file_reports_partial_seen_before_it(self):
+        result = backend._match_search_entries(
+            "/r", ["my notes folder"], ["my notes.txt", "notes.txt"], "notes")
+        self.assertEqual(result, ((os.path.join("/r", "notes.txt"), "file"),
+                                  os.path.join("/r", "my notes folder"),
+                                  os.path.join("/r", "my notes.txt")))
+
+    def test_partial_matches_keep_first_folder_and_first_file(self):
+        result = backend._match_search_entries(
+            "/r", ["old reports", "reports 2"], ["a report.txt", "b report.txt"], "report")
+        self.assertEqual(result, (None,
+                                  os.path.join("/r", "old reports"),
+                                  os.path.join("/r", "a report.txt")))
+
+    def test_no_match_returns_empty_triple(self):
+        self.assertEqual(backend._match_search_entries("/r", ["a"], ["b.txt"], "zzz"),
+                         (None, None, None))
+        self.assertEqual(backend._match_search_entries("/r", [], [], "zzz"), (None, None, None))
+
+
+class YoutubeLookupTests(unittest.TestCase):
+    TITLE = "Song - Artist"
+
+    def _items(self, title="Song - Artist", video_id="vid1"):
+        return {"items": [{"snippet": {"title": title}, "id": {"videoId": video_id}}]}
+
+    def _lookup(self, responses, key="k"):
+        with patch.object(backend, "_yt_api_key", return_value=key), \
+             patch.object(backend, "_yt_get", side_effect=responses) as get, \
+             patch("builtins.print"):
+            return backend._yt_lookup(self.TITLE), get
+
+    def test_lookup_classifies_music_and_other(self):
+        music = {"items": [{"snippet": {"categoryId": backend.YT_MUSIC_CATEGORY_ID}}]}
+        other = {"items": [{"snippet": {"categoryId": "24"}}]}
+        result, get = self._lookup([self._items(), music])
+        self.assertEqual(result, "music")
+        self.assertEqual(get.call_args_list[1].args,
+                         ("videos", {"part": "snippet", "id": "vid1", "key": "k"}))
+        self.assertEqual(self._lookup([self._items(), other])[0], "other")
+
+    def test_lookup_returns_none_without_exact_match_or_video(self):
+        self.assertIsNone(self._lookup([self._items(title="Different")])[0])
+        self.assertIsNone(self._lookup([self._items(), {"items": []}])[0])
+
+    def test_lookup_without_key_warns_only_once(self):
+        with patch.object(backend, "_yt_api_key", return_value=""), \
+             patch.object(backend, "_yt_get") as get, \
+             patch.object(backend, "_yt_warned_no_key", False), \
+             patch("builtins.print") as printed:
+            self.assertIsNone(backend._yt_lookup(self.TITLE))
+            self.assertIsNone(backend._yt_lookup(self.TITLE))
+        self.assertEqual(printed.call_count, 1)
+        get.assert_not_called()
+
+    def test_lookup_http_errors_set_quota_backoff_only_for_quota_statuses(self):
+        for status, expect_backoff in ((403, True), (429, True), (500, False)):
+            with self.subTest(status=status):
+                error = backend.requests.HTTPError(response=Mock(status_code=status))
+                with patch.object(backend, "_yt_quota_until", 0.0), \
+                     patch.object(backend.time, "time", return_value=1000.0):
+                    result, _ = self._lookup(error)
+                    self.assertIsNone(result)
+                    self.assertEqual(backend._yt_quota_until, 4600.0 if expect_backoff else 0.0)
+
+    def test_lookup_http_error_without_response_and_other_failures_return_none(self):
+        with patch.object(backend, "_yt_quota_until", 0.0):
+            self.assertIsNone(self._lookup(backend.requests.HTTPError())[0])
+            self.assertEqual(backend._yt_quota_until, 0.0)
+        for failure in (backend.requests.ConnectionError("down"), ValueError("bad json"), KeyError("x")):
+            with self.subTest(failure=type(failure).__name__):
+                self.assertIsNone(self._lookup(failure)[0])
+
+
 if __name__ == "__main__":
     unittest.main()
