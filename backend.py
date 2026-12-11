@@ -871,6 +871,40 @@ def _parse_weather_target(message):
     return weekday_target if weekday_target is not None else ("current", None)
 
 
+def _format_current_weather(data, city):
+    condition = WMO_WEATHER_CODES.get(data.get("weather_code"), "varied conditions")
+    return (
+        f"It's currently {data['temperature_2m']} degrees Celsius with {condition} "
+        f"in {city}. It feels like {data['apparent_temperature']} degrees, "
+        f"with {data['relative_humidity_2m']}% humidity and "
+        f"wind speeds of {data['wind_speed_10m']} kilometres per hour."
+    )
+
+
+def _format_daily_weather(daily, offset, city):
+    dt = datetime.strptime(daily["time"][offset], "%Y-%m-%d")
+    day_label = "Tomorrow" if offset == 1 else dt.strftime("%A (%b %d)")
+    condition = WMO_WEATHER_CODES.get(daily["weather_code"][offset], "varied conditions")
+    return (
+        f"{day_label} in {city}, expect {condition} with a high of "
+        f"{daily['temperature_2m_max'][offset]}°C, a low of {daily['temperature_2m_min'][offset]}°C, "
+        f"and a {daily['precipitation_probability_max'][offset]}% chance of precipitation."
+    )
+
+
+def _format_week_weather(daily, city):
+    lines = [f"Here is the 7-day forecast for {city}:"]
+    for i in range(1, min(8, len(daily["time"]))):
+        dt = datetime.strptime(daily["time"][i], "%Y-%m-%d")
+        day_name = "Tomorrow" if i == 1 else dt.strftime("%A")
+        condition = WMO_WEATHER_CODES.get(daily["weather_code"][i], "varied conditions")
+        lines.append(
+            f"- {day_name}: {condition.capitalize()}, {daily['temperature_2m_min'][i]}°C to "
+            f"{daily['temperature_2m_max'][i]}°C ({daily['precipitation_probability_max'][i]}% chance of rain)"
+        )
+    return "\n".join(lines)
+
+
 def get_weather(message="", force_today=False):
     with PROCESS_LOCK:
         location = dict(memory_mgr.memory["user_profile"].get("location", {}))
@@ -900,14 +934,7 @@ def get_weather(message="", force_today=False):
                 timeout=10
             )
             response.raise_for_status()
-            data = response.json()["current"]
-            condition = WMO_WEATHER_CODES.get(data.get("weather_code"), "varied conditions")
-            return (
-                f"It's currently {data['temperature_2m']} degrees Celsius with {condition} "
-                f"in {city}. It feels like {data['apparent_temperature']} degrees, "
-                f"with {data['relative_humidity_2m']}% humidity and "
-                f"wind speeds of {data['wind_speed_10m']} kilometres per hour."
-            )
+            return _format_current_weather(response.json()["current"], city)
 
         response = requests.get(
             "https://api.open-meteo.com/v1/forecast",
@@ -922,25 +949,9 @@ def get_weather(message="", force_today=False):
         daily = response.json()["daily"]
 
         if mode == "day":
-            dt = datetime.strptime(daily["time"][offset], "%Y-%m-%d")
-            day_label = "Tomorrow" if offset == 1 else dt.strftime("%A (%b %d)")
-            condition = WMO_WEATHER_CODES.get(daily["weather_code"][offset], "varied conditions")
-            return (
-                f"{day_label} in {city}, expect {condition} with a high of "
-                f"{daily['temperature_2m_max'][offset]}°C, a low of {daily['temperature_2m_min'][offset]}°C, "
-                f"and a {daily['precipitation_probability_max'][offset]}% chance of precipitation."
-            )
+            return _format_daily_weather(daily, offset, city)
 
-        lines = [f"Here is the 7-day forecast for {city}:"]
-        for i in range(1, min(8, len(daily["time"]))):
-            dt = datetime.strptime(daily["time"][i], "%Y-%m-%d")
-            day_name = "Tomorrow" if i == 1 else dt.strftime("%A")
-            condition = WMO_WEATHER_CODES.get(daily["weather_code"][i], "varied conditions")
-            lines.append(
-                f"- {day_name}: {condition.capitalize()}, {daily['temperature_2m_min'][i]}°C to "
-                f"{daily['temperature_2m_max'][i]}°C ({daily['precipitation_probability_max'][i]}% chance of rain)"
-            )
-        return "\n".join(lines)
+        return _format_week_weather(daily, city)
 
     except Exception as error:
         print("Weather error:", error)
@@ -1001,25 +1012,40 @@ def get_fact():
     return "I couldn't retrieve a random fact right now. Please check your connection and try again."
 
 
+def _fetch_joke_api():
+    """Return a JokeAPI joke, or None when the provider has no usable result."""
+    response = requests.get("https://v2.jokeapi.dev/joke/Any", params={"safe-mode": ""}, headers=HEADERS, timeout=10)
+    response.raise_for_status()
+    data = response.json()
+    if data.get("error"):
+        return None
+    if data.get("type") == "single" and data.get("joke"):
+        return str(data["joke"]).strip()
+    if data.get("type") == "twopart" and data.get("setup") and data.get("delivery"):
+        return f"{data['setup'].strip()}\n{data['delivery'].strip()}"
+    return None
+
+
+def _fetch_dad_joke():
+    """Return a dad joke, or None when the provider has no usable result."""
+    response = requests.get("https://icanhazdadjoke.com/", headers={"Accept": "application/json", **HEADERS}, timeout=10)
+    response.raise_for_status()
+    joke_text = str(response.json().get("joke", "")).strip()
+    return joke_text or None
+
+
 def get_joke():
     try:
-        response = requests.get("https://v2.jokeapi.dev/joke/Any", params={"safe-mode": ""}, headers=HEADERS, timeout=10)
-        response.raise_for_status()
-        data = response.json()
-        if not data.get("error"):
-            if data.get("type") == "single" and data.get("joke"):
-                return str(data["joke"]).strip()
-            if data.get("type") == "twopart" and data.get("setup") and data.get("delivery"):
-                return f"{data['setup'].strip()}\n{data['delivery'].strip()}"
+        joke = _fetch_joke_api()
+        if joke:
+            return joke
     except Exception as error:
         print("JokeAPI error:", error)
 
     try:
-        response = requests.get("https://icanhazdadjoke.com/", headers={"Accept": "application/json", **HEADERS}, timeout=10)
-        response.raise_for_status()
-        joke_text = str(response.json().get("joke", "")).strip()
-        if joke_text:
-            return joke_text
+        joke = _fetch_dad_joke()
+        if joke:
+            return joke
     except Exception as error:
         print("DadJoke API error:", error)
 
@@ -1975,6 +2001,15 @@ def _yt_get(path, params):
     return response.json()
 
 
+def _yt_find_exact_video_id(items, title):
+    """Select the first exact normalized title match, preserving API order."""
+    wanted = _yt_norm(title)
+    for item in items:
+        if _yt_norm(item.get("snippet", {}).get("title", "")) == wanted:
+            return item.get("id", {}).get("videoId")
+    return None
+
+
 def _yt_lookup(title):
     """Returns 'music', 'other', or None if it could not be worked out."""
     global _yt_quota_until, _yt_warned_no_key
@@ -1989,12 +2024,7 @@ def _yt_lookup(title):
     try:
         found = _yt_get("search", {"part": "snippet", "q": title, "type": "video", "maxResults": 5, "key": key})
 
-        want = _yt_norm(title)
-        video_id = None
-        for item in found.get("items", []):
-            if _yt_norm(item.get("snippet", {}).get("title", "")) == want:
-                video_id = item.get("id", {}).get("videoId")
-                break
+        video_id = _yt_find_exact_video_id(found.get("items", []), title)
         if not video_id:
             print(f"[YOUTUBE] No exact title match for {title!r}", flush=True)
             return None
@@ -2235,32 +2265,38 @@ class CreatureHandler(BaseHTTPRequestHandler):
         else:
             self._send_text(404, "Not found")
 
-    def do_POST(self):
+    def _read_post_message(self):
+        """Validate and decode a POST body; return None after sending an error."""
         raw_length = self.headers.get("Content-Length")
         if raw_length is None:
             self._send_text(411, "Content-Length is required.")
-            return
+            return None
         try:
             length = int(raw_length)
         except (TypeError, ValueError):
             self._send_text(400, "Invalid Content-Length.")
-            return
+            return None
 
         if length < 0:
             self._send_text(400, "Invalid Content-Length.")
-            return
+            return None
         if length > MAX_REQUEST_BYTES:
             self._send_text(413, "Request is too large.")
-            return
+            return None
 
         try:
             body = self.rfile.read(length)
             if len(body) != length:
                 self._send_text(400, "Incomplete request body.")
-                return
-            message = body.decode("utf-8").strip()
+                return None
+            return body.decode("utf-8").strip()
         except UnicodeDecodeError:
             self._send_text(400, "Request body must be valid UTF-8.")
+            return None
+
+    def do_POST(self):
+        message = self._read_post_message()
+        if message is None:
             return
 
         # Which media session (Spotify, a browser tab ...) is playing right now. Answered from a cache.

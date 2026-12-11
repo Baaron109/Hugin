@@ -178,6 +178,92 @@ class BackendRefactorTests(unittest.TestCase):
             )
             minimize.assert_not_called()
 
+
+
+    def test_post_body_reader_preserves_validation_statuses_and_messages(self):
+        cases = [
+            (None, b"", 411, "Content-Length is required."),
+            ("bad", b"", 400, "Invalid Content-Length."),
+            ("-1", b"", 400, "Invalid Content-Length."),
+            (str(backend.MAX_REQUEST_BYTES + 1), b"", 413, "Request is too large."),
+            ("3", b"ab", 400, "Incomplete request body."),
+            ("1", b"\xff", 400, "Request body must be valid UTF-8."),
+        ]
+        for content_length, body, status, message in cases:
+            with self.subTest(content_length=content_length, status=status):
+                handler = Mock()
+                handler.headers.get.return_value = content_length
+                handler.rfile.read.return_value = body
+                result = backend.CreatureHandler._read_post_message(handler)
+                self.assertIsNone(result)
+                handler._send_text.assert_called_once_with(status, message)
+
+    def test_post_body_reader_accepts_empty_and_strips_utf8_messages(self):
+        for content_length, body, expected in (("0", b"", ""), ("7", " hello ".encode(), "hello")):
+            with self.subTest(expected=expected):
+                handler = Mock()
+                handler.headers.get.return_value = content_length
+                handler.rfile.read.return_value = body
+                self.assertEqual(backend.CreatureHandler._read_post_message(handler), expected)
+                handler._send_text.assert_not_called()
+
+    def test_joke_provider_helpers_preserve_single_and_two_part_formatting(self):
+        with patch.object(backend.requests, "get") as request:
+            request.return_value.raise_for_status.return_value = None
+            request.return_value.json.return_value = {"type": "single", "joke": "  A joke.  "}
+            self.assertEqual(backend._fetch_joke_api(), "A joke.")
+            request.return_value.json.return_value = {
+                "type": "twopart", "setup": "  Setup?  ", "delivery": "  Punchline.  "
+            }
+            self.assertEqual(backend._fetch_joke_api(), "Setup?\nPunchline.")
+
+    def test_get_joke_keeps_provider_fallback_and_final_message(self):
+        with patch.object(backend, "_fetch_joke_api", return_value=None), \
+             patch.object(backend, "_fetch_dad_joke", return_value="Dad joke.") as fallback:
+            self.assertEqual(backend.get_joke(), "Dad joke.")
+            fallback.assert_called_once_with()
+        with patch.object(backend, "_fetch_joke_api", side_effect=RuntimeError("offline")), \
+             patch.object(backend, "_fetch_dad_joke", return_value=None):
+            self.assertEqual(
+                backend.get_joke(),
+                "I couldn't fetch a joke right now. Please check your connection and try again."
+            )
+
+    def test_weather_format_helpers_keep_current_day_and_week_response_shapes(self):
+        current = {
+            "temperature_2m": 20, "apparent_temperature": 19,
+            "relative_humidity_2m": 55, "wind_speed_10m": 12, "weather_code": 0,
+        }
+        self.assertEqual(
+            backend._format_current_weather(current, "Nicosia"),
+            "It's currently 20 degrees Celsius with clear skies in Nicosia. It feels like 19 degrees, "
+            "with 55% humidity and wind speeds of 12 kilometres per hour."
+        )
+        daily = {
+            "time": ["2026-12-11", "2026-12-12", "2026-12-13"],
+            "weather_code": [0, 1, 2],
+            "temperature_2m_max": [20, 21, 22],
+            "temperature_2m_min": [10, 11, 12],
+            "precipitation_probability_max": [0, 10, 20],
+        }
+        self.assertEqual(
+            backend._format_daily_weather(daily, 1, "Nicosia"),
+            "Tomorrow in Nicosia, expect mainly clear skies with a high of 21°C, a low of 11°C, "
+            "and a 10% chance of precipitation."
+        )
+        week = backend._format_week_weather(daily, "Nicosia")
+        self.assertTrue(week.startswith("Here is the 7-day forecast for Nicosia:\n- Tomorrow:"))
+        self.assertIn("- Sunday:", week)
+
+    def test_youtube_exact_title_helper_preserves_first_match_and_unknown(self):
+        items = [
+            {"snippet": {"title": "Different song"}, "id": {"videoId": "first"}},
+            {"snippet": {"title": "Song & Artist"}, "id": {"videoId": "match-1"}},
+            {"snippet": {"title": "song artist"}, "id": {"videoId": "match-2"}},
+        ]
+        self.assertEqual(backend._yt_find_exact_video_id(items, "Song & Artist"), "match-1")
+        self.assertIsNone(backend._yt_find_exact_video_id(items, "No match"))
+
     def test_launcher_uses_extracted_builtin_strategy(self):
         with patch.object(backend, "_open_known_folder", return_value=(None, "calculator")), \
              patch.object(backend, "_open_existing_path", return_value=None), \
