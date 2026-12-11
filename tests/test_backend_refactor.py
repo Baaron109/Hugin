@@ -1,0 +1,193 @@
+"""Regression tests for the backend's extracted routing and parsing helpers."""
+import os
+import importlib
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+
+# RiveScript is an optional runtime dependency and is not installed in the
+# lightweight test environment. The backend only needs its interface here.
+rivescript = types.ModuleType("rivescript")
+
+
+class _RiveScriptStub:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def load_directory(self, *args):
+        pass
+
+    def sort_replies(self):
+        pass
+
+    def set_uservar(self, *args):
+        pass
+
+    def reply(self, *args):
+        return "Hello."
+
+
+rivescript.RiveScript = _RiveScriptStub
+sys.modules.setdefault("rivescript", rivescript)
+
+# Avoid creating or rewriting runtime state files when importing the backend.
+import memory_manager
+import dialogue_engine
+import productivity
+import lookups
+with patch.object(memory_manager, "MemoryManager", return_value=Mock(memory={"user_profile": {}, "preferences": {}})), \
+     patch.object(dialogue_engine, "DialogueEngine", return_value=Mock(current_mood="calm")), \
+     patch.object(productivity, "Productivity", return_value=Mock(handle=Mock(return_value=None))), \
+     patch.object(lookups, "Lookups", return_value=Mock(handle=Mock(return_value=None))):
+    backend = importlib.import_module("backend")
+
+
+class BackendRefactorTests(unittest.TestCase):
+    def test_weather_target_priority_and_offsets(self):
+        self.assertEqual(backend._parse_weather_target(""), ("current", None))
+        self.assertEqual(backend._parse_weather_target("tomorrow"), ("day", 1))
+        self.assertEqual(backend._parse_weather_target("in 8 days"), ("out_of_range", None))
+        self.assertEqual(backend._parse_weather_target("next week"), ("week", None))
+        with patch.object(backend, "datetime") as clock:
+            clock.now.return_value.weekday.return_value = 0
+            self.assertEqual(backend._parse_weather_target("next monday"), ("day", 7))
+            self.assertEqual(backend._parse_weather_target("this monday"), ("current", None))
+
+    def test_preference_request_and_genre_classification(self):
+        self.assertEqual(backend._extract_preference_request("I love astronomy"), (False, "astronomy"))
+        self.assertEqual(backend._extract_preference_request("I hate horror books"), (True, "horror books"))
+        self.assertEqual(backend._extract_preference_request("hello"), (None, None))
+        with patch.object(backend, "find_known_genre", return_value=("Jazz", "music_genres")):
+            self.assertEqual(backend._preference_genre("Jazz music"), ("Jazz", "music_genres"))
+
+    def test_preference_update_persists_interest(self):
+        memory = Mock()
+        memory.memory = {"preferences": {
+            "book_genres": [], "music_genres": [], "disliked_genres": [], "interests": []
+        }}
+        with patch.object(backend, "memory_mgr", memory):
+            response = backend.update_preferences_from_message("I enjoy astronomy")
+        self.assertEqual(response, "I'll remember that you enjoy astronomy book.")
+        self.assertEqual(memory.memory["preferences"]["book_genres"], ["astronomy"])
+        memory.save_memory.assert_called_once_with()
+
+    def test_preference_negative_genre_removes_saved_genre(self):
+        memory = Mock()
+        memory.memory = {"preferences": {
+            "book_genres": ["Horror"], "music_genres": [],
+            "disliked_genres": [], "interests": []
+        }}
+        with patch.object(backend, "memory_mgr", memory), \
+             patch.object(backend, "find_known_genre", return_value=("Horror", "book_genres")):
+            response = backend.update_preferences_from_message("I hate horror books")
+        self.assertEqual(response, "I'll remember that you dislike Horror.")
+        self.assertEqual(memory.memory["preferences"]["book_genres"], [])
+        self.assertEqual(memory.memory["preferences"]["disliked_genres"], ["Horror"])
+
+    def test_location_request_validation(self):
+        self.assertEqual(backend._extract_location_place("I live in London, England"), "London, England")
+        self.assertIsNone(backend._extract_location_place("hello"))
+        self.assertEqual(
+            backend.update_location_from_message("hello"),
+            "Tell me the city you'd like me to save, for example, 'Save my location as London' or 'I live in London, England'."
+        )
+        self.assertEqual(
+            backend.update_location_from_message("Save my location as London, England, UK"),
+            "Please use the format 'City, Country' or just provide the city name."
+        )
+
+    def test_location_lookup_selection_and_persistence(self):
+        results = [
+            {"name": "Paris", "country": "France", "country_code": "FR", "admin1": "Ile-de-France", "latitude": 48.8, "longitude": 2.3},
+            {"name": "Paris", "country": "United States", "country_code": "US", "admin1": "Texas", "latitude": 33.6, "longitude": -95.5},
+        ]
+        self.assertIs(backend._select_location_result(results, "US"), results[1])
+        memory = Mock()
+        memory.memory = {"user_profile": {}}
+        with patch.object(backend, "memory_mgr", memory):
+            location = backend._save_location_result(results[1], "Paris", "US")
+        self.assertEqual(location["country"], "United States")
+        self.assertEqual(memory.memory["user_profile"]["location"], location)
+        memory.save_memory.assert_called_once_with()
+
+    def test_location_update_uses_selected_geocoding_result(self):
+        result = {"name": "London", "country": "United Kingdom", "latitude": 51.5, "longitude": -0.1}
+        memory = Mock()
+        memory.memory = {"user_profile": {}}
+        with patch.object(backend, "_lookup_location", return_value=[result]), \
+             patch.object(backend, "memory_mgr", memory):
+            response = backend.update_location_from_message("Save my location as London, UK")
+        self.assertIn("London, United Kingdom", response)
+        self.assertEqual(memory.memory["user_profile"]["location"]["latitude"], 51.5)
+        memory.save_memory.assert_called_once_with()
+
+    def test_fast_find_target_exact_and_partial_matches(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "Documents"
+            folder.mkdir()
+            (folder / "report.txt").write_text("ok", encoding="utf-8")
+            self.assertEqual(backend._fast_find_target([root], "Documents"), (str(folder), "folder"))
+            self.assertEqual(backend._fast_find_target([root], "report"), (str(folder / "report.txt"), "file"))
+            self.assertEqual(backend._fast_find_target([root], "missing"), (None, None))
+
+    def test_start_menu_shortcuts_skips_unsupported_files(self):
+        walk = [("root", [], ["App.lnk", "readme.txt", "Site.url"])]
+        with patch.object(backend.os.path, "expandvars", side_effect=lambda value: value), \
+             patch.object(backend.os.path, "isdir", return_value=True), \
+             patch.object(backend.os, "walk", side_effect=[iter(walk), iter(walk)]):
+            shortcuts = list(backend._start_menu_shortcuts())
+        self.assertEqual(shortcuts,[("App", os.path.join("root", "App.lnk")),("Site", os.path.join("root", "Site.url")),] * 2)
+
+    def test_process_message_special_messages_keep_early_return(self):
+        with patch.object(backend, "get_weather", return_value="weather") as weather:
+            self.assertEqual(backend.process_message("__WEATHER__"), "weather")
+            weather.assert_called_once_with(force_today=True)
+        self.assertEqual(backend.process_message("   "), "I didn't catch that.")
+
+    def test_process_message_routes_and_records_command(self):
+        memory = Mock()
+        memory.get_recent_context_summary.return_value = "context"
+        dialogue = Mock()
+        dialogue.current_mood = "calm"
+        dialogue.wrap_command_response.return_value = "wrapped"
+        with patch.object(backend, "_prepare_message", return_value=("tell me a fact", "tell me a fact", None, None)), \
+             patch.object(backend, "memory_mgr", memory), \
+             patch.object(backend, "dialogue", dialogue), \
+             patch.object(backend, "router") as router, \
+             patch.object(backend, "dispatch_intent", return_value="fact result"):
+            router.classify.return_value = ("fact", True, "fact")
+            self.assertEqual(backend.process_message("tell me a fact"), "wrapped")
+        self.assertEqual(memory.last_command_executed, "fact")
+        memory.record_turn.assert_called_once_with("tell me a fact", "wrapped", "fact", "fact")
+        memory.touch_interaction.assert_called_once_with()
+        memory.record_topic_mention.assert_called_once_with("fact", snippet=None)
+        dialogue.update_mood_after_turn.assert_called_once_with("fact", "tell me a fact")
+
+    def test_window_classifier_preserves_math_and_question_guards(self):
+        with patch.object(backend, "custom_minimize_window") as minimize, \
+             patch.object(backend, "custom_minimize_all", return_value="minimized"):
+            self.assertIsNone(backend._classify_window_command("how do i minimize chrome"))
+            self.assertIsNone(backend._classify_window_command("min(3, 4)"))
+            self.assertEqual(
+                backend._classify_window_command("minimize all windows"),
+                ("window_minimize_all", "minimized", "windows")
+            )
+            minimize.assert_not_called()
+
+    def test_launcher_uses_extracted_builtin_strategy(self):
+        with patch.object(backend, "_open_known_folder", return_value=(None, "calculator")), \
+             patch.object(backend, "_open_existing_path", return_value=None), \
+             patch.object(backend, "_launch_builtin_app", return_value="Opening calculator!"), \
+             patch.object(backend, "_launch_matching_shortcut") as shortcut, \
+             patch.object(backend, "_launch_filesystem_target") as filesystem:
+            self.assertEqual(backend.find_and_launch_app("calculator"), "Opening calculator!")
+        shortcut.assert_not_called()
+        filesystem.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

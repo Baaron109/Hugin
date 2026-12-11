@@ -64,6 +64,7 @@ Desktop-Observer/
 │   └── windows.py        # Win32 window enumeration and minimization
 ├── brain/                # RiveScript dialogue, command, and math pattern files
 └── data/                 # Local runtime JSON storage (memory, state, reminders)
+├── test/                 # Developer tests for script changes (unnecessary for general use)
 ```
 
 ---

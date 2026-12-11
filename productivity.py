@@ -125,67 +125,94 @@ def _clock_hours(h, ap):
     return [h % 12, h % 12 + 12]
 
 
+def _clock_day_offsets(now, day):
+    """Return the calendar-day offsets allowed by a parsed day constraint."""
+    if day and day[0] == "tonight":
+        return [0]
+    if day is None:
+        return [0, 1]
+    if day[0] == "offset":
+        return [day[1]]
+    ahead = (day[1] - now.weekday()) % 7
+    return [ahead, ahead + 7]
+
+
 def _resolve_clock(hours, minute, now, day):
     """Earliest future datetime matching one of `hours`:`minute`, honouring a day constraint."""
     if minute > 59:
         return None
     if day and day[0] == "tonight":
-        evening = [x for x in hours if x >= 12]
-        hours = evening or hours
-        day_offsets = [0]
-    elif day is None:
-        day_offsets = [0, 1]
-    elif day[0] == "offset":
-        day_offsets = [day[1]]
-    else:                                              # weekday
-        ahead = (day[1] - now.weekday()) % 7
-        day_offsets = [ahead, ahead + 7]
+        hours = _evening_clock_hours(hours)
+    return _earliest_clock_candidate(hours, minute, now, _clock_day_offsets(now, day))
 
-    best = None
-    for offset in day_offsets:
-        for hour in hours:
-            candidate = (now + timedelta(days=offset)).replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if candidate > now and (best is None or candidate < best):
-                best = candidate
-    return best
+
+def _evening_clock_hours(hours):
+    evening = [hour for hour in hours if hour >= 12]
+    return evening or hours
+
+
+def _earliest_clock_candidate(hours, minute, now, day_offsets):
+    candidates = [
+        (now + timedelta(days=offset)).replace(
+            hour=hour, minute=minute, second=0, microsecond=0
+        )
+        for offset in day_offsets
+        for hour in hours
+    ]
+    return min((candidate for candidate in candidates if candidate > now), default=None)
+
+
+def _find_relative_when(text, now):
+    match = _RX_IN_DURATION.search(text)
+    if not match:
+        return None
+    seconds = _parse_duration(match.group("dur"))
+    if not seconds:
+        return None
+    return now + timedelta(seconds=seconds), [match.span()], seconds
+
+
+def _find_day_constraint(text):
+    match = _RX_DAY.search(text)
+    if not match:
+        return None, []
+    if match.group("rel"):
+        relative = match.group("rel").lower()
+        day = ("tonight",) if relative == "tonight" else (
+            "offset", 1 if relative == "tomorrow" else 0
+        )
+    else:
+        day = ("weekday", _WEEKDAYS[match.group("wd").lower()])
+    return day, [match.span()]
+
+
+def _find_clock_time(text):
+    noon = _RX_NOON.search(text)
+    if noon:
+        hour = 12 if noon.group("word").lower() == "noon" else 0
+        return [hour], 0, noon.span(), False
+
+    for pattern in (_RX_CLOCK_AT, _RX_CLOCK_AMPM, _RX_CLOCK_24H):
+        match = pattern.search(text)
+        if not match:
+            continue
+        ap = match.groupdict().get("ap")
+        hours = _clock_hours(int(match.group("h")), ap)
+        minute = int(match.group("m") or 0)
+        return hours, minute, match.span(), hours is None
+    return None, None, None, False
 
 
 def _find_when(text, now):
     """Find a time in free text. Returns (datetime, spans_to_remove, relative_seconds|None) or None."""
-    match = _RX_IN_DURATION.search(text)
-    if match:
-        seconds = _parse_duration(match.group("dur"))
-        if seconds:
-            return now + timedelta(seconds=seconds), [match.span()], seconds
+    relative = _find_relative_when(text, now)
+    if relative:
+        return relative
 
-    spans = []
-    day = None
-    day_match = _RX_DAY.search(text)
-    if day_match:
-        if day_match.group("rel"):
-            rel = day_match.group("rel").lower()
-            day = ("tonight",) if rel == "tonight" else ("offset", 1 if rel == "tomorrow" else 0)
-        else:
-            day = ("weekday", _WEEKDAYS[day_match.group("wd").lower()])
-        spans.append(day_match.span())
-
-    hours = minute = None
-    clock_span = None
-    noon = _RX_NOON.search(text)
-    if noon:
-        hours, minute, clock_span = [12 if noon.group("word").lower() == "noon" else 0], 0, noon.span()
-    else:
-        for rx in (_RX_CLOCK_AT, _RX_CLOCK_AMPM, _RX_CLOCK_24H):
-            found = rx.search(text)
-            if not found:
-                continue
-            ap = found.groupdict().get("ap")
-            hours = _clock_hours(int(found.group("h")), ap)
-            minute = int(found.group("m") or 0)
-            clock_span = found.span()
-            break
-        if clock_span and hours is None:
-            return None
+    day, spans = _find_day_constraint(text)
+    hours, minute, clock_span, invalid_clock = _find_clock_time(text)
+    if invalid_clock:
+        return None
 
     if clock_span:
         spans.append(clock_span)
@@ -552,13 +579,16 @@ class Productivity:
     def _load(self):
         try:
             loaded = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                for key, default in self.data.items():
-                    value = loaded.get(key, default)
-                    if isinstance(value, type(default)) or value is None:
-                        self.data[key] = value
         except (OSError, ValueError):
-            pass
+            return
+        if isinstance(loaded, dict):
+            self._apply_loaded_data(loaded)
+
+    def _apply_loaded_data(self, loaded):
+        for key, default in self.data.items():
+            value = loaded.get(key, default)
+            if isinstance(value, type(default)) or value is None:
+                self.data[key] = value
 
     def _save(self):
         try:
@@ -633,28 +663,54 @@ class Productivity:
 
     def _h_reminders(self, text):
         low = text.lower()
+        for handler in (self._handle_reminder_cancellation,
+                        self._handle_reminder_listing,
+                        self._handle_reminder_creation):
+            reply = handler(text, low)
+            if reply is not None:
+                return reply
+        return None
 
-        cancel = _RX_CANCEL_REMINDER.match(text) or _RX_CANCEL_REMINDER_OFF.match(text)
-        if cancel:
-            return self._cancel_reminders(cancel.group("kind"), cancel.groupdict().get("all"), cancel.groupdict().get("num"))
-        if _RX_LIST_REMINDERS.match(text) and not re.match(r"^(?:what(?:'s|s|\s+is)|define)\s+an?\s+(?:timer|alarm|reminder)s?$", low):
-            only = None
-            if re.search(r"\btimers?\b|how\s+(?:much\s+time|long)", low) and not re.search(r"reminder|alarm", low):
-                only = {"timer", "pomodoro"}
-            elif re.search(r"\balarms?\b", low) and not re.search(r"reminder|timer", low):
-                only = {"alarm"}
-            return self._list_reminders(only)
+    def _handle_reminder_cancellation(self, text, _low):
+        match = _RX_CANCEL_REMINDER.match(text) or _RX_CANCEL_REMINDER_OFF.match(text)
+        if not match:
+            return None
+        return self._cancel_reminders(
+            match.group("kind"), match.groupdict().get("all"), match.groupdict().get("num")
+        )
 
+    def _handle_reminder_listing(self, text, low):
+        if not _RX_LIST_REMINDERS.match(text):
+            return None
+        if re.match(r"^(?:what(?:'s|s|\s+is)|define)\s+an?\s+(?:timer|alarm|reminder)s?$", low):
+            return None
+        only = None
+        if re.search(r"\btimers?\b|how\s+(?:much\s+time|long)", low) and not re.search(r"reminder|alarm", low):
+            only = {"timer", "pomodoro"}
+        elif re.search(r"\balarms?\b", low) and not re.search(r"reminder|timer", low):
+            only = {"alarm"}
+        return self._list_reminders(only)
+
+    def _handle_reminder_creation(self, text, low):
         if _RX_REMIND_ME.match(low):
             return self._create_reminder(_canonical_reminder(text))
-        if _RX_COUNTDOWN.match(low) and _RX_ANY_DURATION.search(low):
+        if self._is_timer_request(low):
             return self._create_timer(text)
-        if re.search(r"\btimer\b", low) and _RX_TIMER_START.match(low):
-            return self._create_timer(text)
-        if (re.search(r"\balarm\b", low) and _RX_ALARM_START.match(low)) \
-                or re.match(r"^(?:please\s+)?wake\s+me\b", low):
+        if self._is_alarm_request(low):
             return self._create_alarm(text)
         return None
+
+    @staticmethod
+    def _is_timer_request(low):
+        countdown = _RX_COUNTDOWN.match(low) and _RX_ANY_DURATION.search(low)
+        named_timer = re.search(r"\btimer\b", low) and _RX_TIMER_START.match(low)
+        return bool(countdown or named_timer)
+
+    @staticmethod
+    def _is_alarm_request(low):
+        named_alarm = re.search(r"\balarm\b", low) and _RX_ALARM_START.match(low)
+        wake_request = re.match(r"^(?:please\s+)?wake\s+me\b", low)
+        return bool(named_alarm or wake_request)
 
     def _too_many(self):
         return len(self.data["reminders"]) >= MAX_ACTIVE_REMINDERS
@@ -675,8 +731,7 @@ class Productivity:
         now = datetime.now()
         found = _find_when(text, now)
         if not found:
-            return ("When should I remind you? Try 'remind me to stretch in 30 minutes', "
-                    "'remind me at 5pm to call Sam' or 'remind me tomorrow to pay rent'.")
+            return self._reminder_time_prompt()
         due_dt, spans, relative = found
         if relative and relative > MAX_DURATION_SECONDS:
             return "I can only set reminders up to a week ahead for now."
@@ -686,6 +741,14 @@ class Productivity:
                 return "I'm already tracking too many reminders. Cancel a few first."
             self._add_reminder("reminder", body, due_dt.timestamp())
             self._save()
+        return self._reminder_created_reply(text, body, due_dt, now, relative)
+
+    @staticmethod
+    def _reminder_time_prompt():
+        return ("When should I remind you? Try 'remind me to stretch in 30 minutes', "
+                "'remind me at 5pm to call Sam' or 'remind me tomorrow to pay rent'.")
+
+    def _reminder_created_reply(self, text, body, due_dt, now, relative):
         when = f"in {_fmt_seconds(relative)}" if relative else _describe_due(due_dt, now)
         hint = self._ampm_hint(text, relative)
         if body:
@@ -743,55 +806,88 @@ class Productivity:
         with self.lock:
             matching = [r for r in self.data["reminders"] if r["kind"] == kind]
             if number:
-                target = next((r for r in matching if r["id"] == int(number)), None)
-                if not target:
-                    return f"I don't have a {kind} numbered {number}."
-                self.data["reminders"].remove(target)
-                self._save()
-                return f"Cancelled {kind} #{number}."
+                return self._cancel_numbered_reminder(kind, number, matching)
             if not matching:
                 return f"You don't have any active {kind}s."
-            if all_word or len(matching) == 1 or kind_word.lower().endswith("s"):
-                for r in matching:
-                    self.data["reminders"].remove(r)
-                self._save()
-                return f"Cancelled {len(matching)} {kind}{'s' if len(matching) != 1 else ''}."
-            ids = ", ".join(f"#{r['id']}" for r in matching)
+            if self._should_cancel_all(kind_word, all_word, matching):
+                return self._cancel_matching_reminders(kind, matching)
+            ids = ", ".join(f"#{reminder['id']}" for reminder in matching)
             return f"You have several {kind}s ({ids}). Say 'cancel {kind} 3' or 'cancel all {kind}s'."
+
+    def _cancel_numbered_reminder(self, kind, number, matching):
+        target = next((reminder for reminder in matching if reminder["id"] == int(number)), None)
+        if not target:
+            return f"I don't have a {kind} numbered {number}."
+        self.data["reminders"].remove(target)
+        self._save()
+        return f"Cancelled {kind} #{number}."
+
+    @staticmethod
+    def _should_cancel_all(kind_word, all_word, matching):
+        return bool(all_word) or len(matching) == 1 or kind_word.lower().endswith("s")
+
+    def _cancel_matching_reminders(self, kind, matching):
+        for reminder in matching:
+            self.data["reminders"].remove(reminder)
+        self._save()
+        count = len(matching)
+        return f"Cancelled {count} {kind}{'s' if count != 1 else ''}."
 
     # ---------- pomodoro ----------
 
     def _h_pomodoro(self, text):
         low = text.lower()
-        if re.match(r"^(?:please\s+)?(?:stop|cancel|end|quit|abort|finish|turn\s+off|kill|exit)\s+(?:the\s+|my\s+|this\s+|current\s+)?"
-                    r"(?:pomodoro|focus)(?:\s+(?:session|timer|mode|cycle|sprint))?$", low):
+        if self._is_pomodoro_stop(low):
             return self._stop_pomodoro()
-        if re.search(r"\bpomodoro\s+(?:status|progress|left|remaining)\b|\bhow\s+many\s+pomodoros?\b"
-                     r"|\bhow(?:'s|\s+is)\s+(?:my|the)\s+(?:pomodoro|focus)\b|\b(?:status|progress)\s+of\s+(?:my|the)\s+pomodoro\b"
-                     r"|\b(?:time|how\s+long)\s+(?:is\s+)?(?:left|remaining)\s+(?:on|in)\s+(?:my|the)\s+(?:pomodoro|focus)", low):
+        if self._is_pomodoro_status(low):
             return self._pomodoro_status()
-
-        focus = re.match(r"^(?:please\s+)?(?:(?:start|begin|do|run|set\s+up)\s+)?(?:an?\s+|my\s+|the\s+)?focus(?:ed)?\s+(?:session\s+|timer\s+|mode\s+)?for\s+(?P<dur>.+)$", low)
-        if focus:
-            seconds = _parse_duration(focus.group("dur"))
+        focus = self._focus_duration_request(low)
+        if focus is not None:
+            seconds = _parse_duration(focus)
             if seconds:
                 return self._start_pomodoro(max(1, round(seconds / 60)), 5)
             return None
+        return self._start_pomodoro_request(low)
 
+    @staticmethod
+    def _is_pomodoro_stop(low):
+        return bool(re.match(
+            r"^(?:please\s+)?(?:stop|cancel|end|quit|abort|finish|turn\s+off|kill|exit)\s+(?:the\s+|my\s+|this\s+|current\s+)?"
+            r"(?:pomodoro|focus)(?:\s+(?:session|timer|mode|cycle|sprint))?$", low
+        ))
+
+    @staticmethod
+    def _is_pomodoro_status(low):
+        return bool(re.search(
+            r"\bpomodoro\s+(?:status|progress|left|remaining)\b|\bhow\s+many\s+pomodoros?\b"
+            r"|\bhow(?:'s|\s+is)\s+(?:my|the)\s+(?:pomodoro|focus)\b|\b(?:status|progress)\s+of\s+(?:my|the)\s+pomodoro\b"
+            r"|\b(?:time|how\s+long)\s+(?:is\s+)?(?:left|remaining)\s+(?:on|in)\s+(?:my|the)\s+(?:pomodoro|focus)", low
+        ))
+
+    @staticmethod
+    def _focus_duration_request(low):
+        match = re.match(
+            r"^(?:please\s+)?(?:(?:start|begin|do|run|set\s+up)\s+)?(?:an?\s+|my\s+|the\s+)?focus(?:ed)?\s+(?:session\s+|timer\s+|mode\s+)?for\s+(?P<dur>.+)$",
+            low
+        )
+        return match.group("dur") if match else None
+
+    def _start_pomodoro_request(self, low):
         start = re.match(
             r"^(?:please\s+)?(?:start|begin|set\s+up|run|do|go\s+for|try|kick\s+off|fire\s+up|launch|get\s+going\s+on|let'?s\s+do)?\s*"
             r"(?:an?\s+|my\s+|the\s+|another\s+)?(?P<pre>\d+)?\s*(?:-?\s*min(?:ute)?s?\s+)?"
-            r"(?:pomodoro|focus\s+(?:session|timer|mode|sprint))\b(?P<tail>.*)$", low)
-        if start:
-            tail = (start.group("pre") + " " if start.group("pre") else "") + start.group("tail")
-            pair = re.search(r"(\d+)\s*(?:/|-|and|,)\s*(\d+)", tail)
-            single = re.search(r"(\d+)", tail)
-            if pair:
-                return self._start_pomodoro(int(pair.group(1)), int(pair.group(2)))
-            if single:
-                return self._start_pomodoro(int(single.group(1)), 5)
-            return self._start_pomodoro(25, 5)
-        return None
+            r"(?:pomodoro|focus\s+(?:session|timer|mode|sprint))\b(?P<tail>.*)$", low
+        )
+        if not start:
+            return None
+        tail = (start.group("pre") + " " if start.group("pre") else "") + start.group("tail")
+        pair = re.search(r"(\d+)\s*(?:/|-|and|,)\s*(\d+)", tail)
+        if pair:
+            return self._start_pomodoro(int(pair.group(1)), int(pair.group(2)))
+        single = re.search(r"(\d+)", tail)
+        if single:
+            return self._start_pomodoro(int(single.group(1)), 5)
+        return self._start_pomodoro(25, 5)
 
     def _start_pomodoro(self, work, short_break):
         if not 1 <= work <= 180 or not 1 <= short_break <= 60:
@@ -868,23 +964,47 @@ class Productivity:
 
     def _resolve_index(self, items, query):
         query = query.strip().strip("\"'")
-        number = re.fullmatch(r"(?:#|number\s+|no\.?\s*|item\s+|task\s+)?(\d+)", query, re.I)
-        if number:
-            index = int(number.group(1)) - 1
-            return index if 0 <= index < len(items) else None
+        if re.fullmatch(r"(?:#|number\s+|no\.?\s*|item\s+|task\s+)?\d+", query, re.I):
+            return self._resolve_numeric_index(items, query)
+        exact = self._resolve_exact_item(items, query)
+        if exact is not None:
+            return exact
+        partial = self._resolve_partial_item(items, query)
+        if partial is not None:
+            return partial
+        return self._resolve_fuzzy_item(items, query)
+
+    @staticmethod
+    def _resolve_numeric_index(items, query):
+        match = re.fullmatch(r"(?:#|number\s+|no\.?\s*|item\s+|task\s+)?(\d+)", query, re.I)
+        if not match:
+            return None
+        index = int(match.group(1)) - 1
+        return index if 0 <= index < len(items) else None
+
+    @staticmethod
+    def _resolve_exact_item(items, query):
         lowered = query.casefold()
         for index, item in enumerate(items):
             if lowered == item["text"].casefold():
                 return index
+        return None
+
+    @staticmethod
+    def _resolve_partial_item(items, query):
+        lowered = query.casefold()
         for index, item in enumerate(items):
             if lowered in item["text"].casefold():
                 return index
-        if process and items:
-            match = process.extractOne(lowered, [i["text"].casefold() for i in items],
-                                       scorer=fuzz.partial_ratio, score_cutoff=80)
-            if match:
-                return match[2]
         return None
+
+    @staticmethod
+    def _resolve_fuzzy_item(items, query):
+        if not process or not items:
+            return None
+        match = process.extractOne(query.casefold(), [item["text"].casefold() for item in items],
+                                   scorer=fuzz.partial_ratio, score_cutoff=80)
+        return match[2] if match else None
 
     def _show_list(self, name):
         with self.lock:
@@ -898,180 +1018,315 @@ class Productivity:
         return "\n".join(lines)
 
     def _h_lists(self, text):
+        for handler in (self._handle_list_add, self._handle_list_show,
+                        self._handle_list_complete, self._handle_list_delete,
+                        self._handle_list_clear):
+            reply = handler(text)
+            if reply is not None:
+                return reply
+        return None
+
+    def _handle_list_add(self, text):
         match = _RX_ADD_ITEM.match(text)
         colon = None if match else (_RX_TODO_COLON.match(text) or _RX_ADD_TASK.match(text))
-        if match or colon:
-            name = _list_name(match.group("target")) if match else "todo"
-            raw = (match or colon).group("item").strip(" ,.;")
-            parts = re.split(r"\s*,\s*" if name == "todo" else r"\s*,\s*|\s+and\s+", raw)
-            items = [clean.strip(" ,.;") for clean in parts if clean.strip(" ,.;")]
-            if not items:
-                return "What would you like me to add?"
-            with self.lock:
-                target = self.data["lists"].setdefault(name, [])
-                added = []
-                for item in items[:20]:
-                    if item.casefold() not in (existing["text"].casefold() for existing in target):
-                        target.append({"text": item, "done": False})
-                        added.append(item)
-                self._save()
-            label = _list_label(name)
-            if not added:
-                return f"That's already on your {label}."
-            return f"Added {', '.join(added)} to your {label}."
+        if not (match or colon):
+            return None
+        name = _list_name(match.group("target")) if match else "todo"
+        raw = (match or colon).group("item").strip(" ,.;")
+        items = self._split_list_items(raw, name)
+        if not items:
+            return "What would you like me to add?"
+        added = self._add_list_items(name, items)
+        label = _list_label(name)
+        if not added:
+            return f"That's already on your {label}."
+        return f"Added {', '.join(added)} to your {label}."
 
+    @staticmethod
+    def _split_list_items(raw, name):
+        separator = r"\s*,\s*" if name == "todo" else r"\s*,\s*|\s+and\s+"
+        return [item.strip(" ,.;") for item in re.split(separator, raw) if item.strip(" ,.;")]
+
+    def _add_list_items(self, name, items):
+        with self.lock:
+            target = self.data["lists"].setdefault(name, [])
+            added = self._append_unique_list_items(target, items)
+            self._save()
+        return added
+
+    @staticmethod
+    def _append_unique_list_items(target, items):
+        added = []
+        for item in items[:20]:
+            existing_names = (entry["text"].casefold() for entry in target)
+            if item.casefold() not in existing_names:
+                target.append({"text": item, "done": False})
+                added.append(item)
+        return added
+
+    def _handle_list_show(self, text):
         match = _RX_SHOW_LIST.match(text)
-        if match:
-            return self._show_list(_list_name(match.group("target")))
+        if not match:
+            return None
+        return self._show_list(_list_name(match.group("target")))
 
+    def _handle_list_complete(self, text):
         match = _RX_TASK_DONE.match(text) or _RX_DONE_ITEM.match(text) or _RX_DONE_ITEM_OFF.match(text)
-        if match:
-            explicit = "target" in match.groupdict() and match.group("target")
-            name = _list_name(match.group("target")) if explicit else "todo"
-            with self.lock:
-                items = self.data["lists"].get(name, [])
-                index = self._resolve_index(items, match.group("item"))
-                if index is None:
-                    # "mark my words" and friends: only complain if they named a list
-                    return f"I couldn't find that on your {_list_label(name)}." if explicit else None
-                items[index]["done"] = True
-                self._save()
-                return f"Checked off: {items[index]['text']}."
+        if not match:
+            return None
+        explicit = "target" in match.groupdict() and match.group("target")
+        name = _list_name(match.group("target")) if explicit else "todo"
+        with self.lock:
+            items = self.data["lists"].get(name, [])
+            index = self._resolve_index(items, match.group("item"))
+            if index is None:
+                # "mark my words" and friends: only complain if they named a list
+                return f"I couldn't find that on your {_list_label(name)}." if explicit else None
+            items[index]["done"] = True
+            self._save()
+            return f"Checked off: {items[index]['text']}."
 
+    def _handle_list_delete(self, text):
         match = _RX_DELETE_TASK_NUM.match(text) or _RX_REMOVE_ITEM.match(text)
-        if match:
-            name = _list_name(match.group("target")) if match.group("target") else "todo"
-            with self.lock:
-                items = self.data["lists"].get(name, [])
-                index = self._resolve_index(items, match.group("item"))
-                if index is None:
-                    return f"I couldn't find that on your {_list_label(name)}."
-                removed = items.pop(index)
-                self._save()
-                return f"Removed {removed['text']} from your {_list_label(name)}."
+        if not match:
+            return None
+        name = _list_name(match.group("target")) if match.group("target") else "todo"
+        with self.lock:
+            items = self.data["lists"].get(name, [])
+            index = self._resolve_index(items, match.group("item"))
+            if index is None:
+                return f"I couldn't find that on your {_list_label(name)}."
+            removed = items.pop(index)
+            self._save()
+            return f"Removed {removed['text']} from your {_list_label(name)}."
 
+    def _handle_list_clear(self, text):
         match = _RX_CLEAR_LIST.match(text)
-        if match:
-            name = _list_name(match.group("target"))
-            with self.lock:
-                items = self.data["lists"].get(name, [])
-                if match.group("done"):
-                    before = len(items)
-                    items[:] = [i for i in items if not i["done"]]
-                    self._save()
-                    removed = before - len(items)
-                    return f"Cleared {removed} completed item{'s' if removed != 1 else ''}."
-                if not items:
-                    return f"Your {_list_label(name)} is already empty."
-                return self._confirm_prompt("list", name, len(items), _list_label(name))
-        return None
+        if not match:
+            return None
+        name = _list_name(match.group("target"))
+        with self.lock:
+            items = self.data["lists"].get(name, [])
+            if match.group("done"):
+                before = len(items)
+                items[:] = [item for item in items if not item["done"]]
+                self._save()
+                removed = before - len(items)
+                return f"Cleared {removed} completed item{'s' if removed != 1 else ''}."
+            if not items:
+                return f"Your {_list_label(name)} is already empty."
+            return self._confirm_prompt("list", name, len(items), _list_label(name))
 
     # ---------- notes ----------
 
     def _h_notes(self, text):
-        match = _RX_NOTE_ADD.match(text)
-        if match:
-            body = next((g for g in match.groups() if g), "").strip(" ,.;")
-            body = re.sub(r"^(?:saying|that\s+says|which\s+says|reading|to\s+self|about|to)\s*[:,-]?\s+", "", body, flags=re.I).strip(" ,.;")
-            if not body:
-                return "What should the note say?"
-            with self.lock:
-                self.data["notes"].append({"text": body, "created": datetime.now().isoformat(timespec="minutes")})
-                self._save()
-                return f"Noted. (That's note {len(self.data['notes'])}.)"
-
-        if _RX_NOTES_SHOW.match(text):
-            with self.lock:
-                notes = list(self.data["notes"])
-            if not notes:
-                return "You don't have any notes yet. Say 'note: ...' to save one."
-            start = max(0, len(notes) - 20)
-            lines = [f"Your notes{' (latest 20)' if start else ''}:"]
-            for number, note in enumerate(notes[start:], start + 1):
-                stamp = datetime.fromisoformat(note["created"]).strftime("%b %d, %H:%M")
-                lines.append(f"{number}. [{stamp}] {note['text']}")
-            return "\n".join(lines)
-
-        match = _RX_NOTE_DELETE.match(text)
-        if match:
-            index = int(match.group("num")) - 1
-            with self.lock:
-                if not 0 <= index < len(self.data["notes"]):
-                    return f"I don't have a note {match.group('num')}."
-                removed = self.data["notes"].pop(index)
-                self._save()
-                return f"Deleted note: {removed['text']}"
-
-        match = _RX_NOTES_SEARCH.match(text)
-        if match:
-            query = match.group("q").strip().casefold()
-            with self.lock:
-                hits = [(n, note) for n, note in enumerate(self.data["notes"], 1) if query in note["text"].casefold()]
-            if not hits:
-                return f"No notes mention '{match.group('q').strip()}'."
-            return "Matching notes:\n" + "\n".join(f"{n}. {note['text']}" for n, note in hits[:15])
-
-        if _RX_NOTES_CLEAR.match(text):
-            with self.lock:
-                count = len(self.data["notes"])
-            if not count:
-                return "You don't have any notes to clear."
-            return self._confirm_prompt("notes", None, count, "notes")
+        for handler in (self._handle_note_add, self._handle_notes_show,
+                        self._handle_note_delete, self._handle_notes_search,
+                        self._handle_notes_clear):
+            reply = handler(text)
+            if reply is not None:
+                return reply
         return None
+
+    def _handle_note_add(self, text):
+        match = _RX_NOTE_ADD.match(text)
+        if not match:
+            return None
+        body = next((group for group in match.groups() if group), "").strip(" ,.;")
+        body = re.sub(
+            r"^(?:saying|that\s+says|which\s+says|reading|to\s+self|about|to)\s*[:,-]?\s+",
+            "", body, flags=re.I
+        ).strip(" ,.;")
+        if not body:
+            return "What should the note say?"
+        with self.lock:
+            self.data["notes"].append({"text": body, "created": datetime.now().isoformat(timespec="minutes")})
+            self._save()
+            return f"Noted. (That's note {len(self.data['notes'])}.)"
+
+    def _handle_notes_show(self, text):
+        if not _RX_NOTES_SHOW.match(text):
+            return None
+        with self.lock:
+            notes = list(self.data["notes"])
+        if not notes:
+            return "You don't have any notes yet. Say 'note: ...' to save one."
+        start = max(0, len(notes) - 20)
+        lines = [f"Your notes{' (latest 20)' if start else ''}:"]
+        for number, note in enumerate(notes[start:], start + 1):
+            stamp = datetime.fromisoformat(note["created"]).strftime("%b %d, %H:%M")
+            lines.append(f"{number}. [{stamp}] {note['text']}")
+        return "\n".join(lines)
+
+    def _handle_note_delete(self, text):
+        match = _RX_NOTE_DELETE.match(text)
+        if not match:
+            return None
+        index = int(match.group("num")) - 1
+        with self.lock:
+            if not 0 <= index < len(self.data["notes"]):
+                return f"I don't have a note {match.group('num')}."
+            removed = self.data["notes"].pop(index)
+            self._save()
+            return f"Deleted note: {removed['text']}"
+
+    def _handle_notes_search(self, text):
+        match = _RX_NOTES_SEARCH.match(text)
+        if not match:
+            return None
+        query = match.group("q").strip().casefold()
+        with self.lock:
+            hits = [(number, note) for number, note in enumerate(self.data["notes"], 1)
+                    if query in note["text"].casefold()]
+        if not hits:
+            return f"No notes mention '{match.group('q').strip()}'."
+        return "Matching notes:\n" + "\n".join(
+            f"{number}. {note['text']}" for number, note in hits[:15]
+        )
+
+    def _handle_notes_clear(self, text):
+        if not _RX_NOTES_CLEAR.match(text):
+            return None
+        with self.lock:
+            count = len(self.data["notes"])
+        if not count:
+            return "You don't have any notes to clear."
+        return self._confirm_prompt("notes", None, count, "notes")
 
     # ---------- media and system ----------
 
     def _h_system(self, text):
         # "turn the music off" -> "turn off the music"
-        text = re.sub(r"^((?:please\s+)?(?:turn|switch|shut))\s+(?!on\b|off\b|up\b|down\b)(.+?)\s+(on|off)$", r"\1 \3 \2", text, flags=re.I)
+        text = re.sub(
+            r"^((?:please\s+)?(?:turn|switch|shut))\s+(?!on\b|off\b|up\b|down\b)(.+?)\s+(on|off)$",
+            r"\1 \3 \2", text, flags=re.I
+        )
+        for handler in (self._handle_volume_command, self._handle_media_command,
+                        self._handle_desktop_command):
+            reply = handler(text)
+            if reply is not None:
+                return reply
+        return None
 
+    def _handle_volume_command(self, text):
+        for handler in (self._handle_volume_set, self._handle_volume_step,
+                        self._handle_volume_feedback, self._handle_mute_command):
+            reply = handler(text)
+            if reply is not None:
+                return reply
+        return None
+
+    @staticmethod
+    def _handle_volume_set(text):
         match = _RX_VOLUME_SET.match(text)
-        if match:
-            token = match.group("n").lower()
-            level = _LEVEL_WORDS.get(token) if not token.isdigit() else int(token)
-            return _volume_set(level)
+        if not match:
+            return None
+        token = match.group("n").lower()
+        level = _LEVEL_WORDS.get(token) if not token.isdigit() else int(token)
+        return _volume_set(level)
+
+    @staticmethod
+    def _handle_volume_step(text):
         match = _RX_VOLUME_STEP.match(text)
-        if match:
-            direction = match.group("dir") or match.group("dir2") or match.group("dir4")
-            if not direction:
-                direction = "up" if match.group("verb3").lower() in ("raise", "increase", "boost", "lift") else "down"
-            soft = (match.group("soft") or "").lower()
-            if match.group("n"):
-                amount = int(match.group("n"))
-            elif soft in ("a lot", "a ton", "a few notches"):
-                amount = 25
-            elif soft:
-                amount = 5
-            else:
-                amount = 10
-            return _volume_change(direction.lower(), amount)
+        if not match:
+            return None
+        direction = Productivity._volume_step_direction(match)
+        amount = Productivity._volume_step_amount(match)
+        return _volume_change(direction.lower(), amount)
+
+    @staticmethod
+    def _volume_step_direction(match):
+        direction = match.group("dir") or match.group("dir2") or match.group("dir4")
+        if direction:
+            return direction
+        return "up" if match.group("verb3").lower() in ("raise", "increase", "boost", "lift") else "down"
+
+    @staticmethod
+    def _volume_step_amount(match):
+        if match.group("n"):
+            return int(match.group("n"))
+        soft = (match.group("soft") or "").lower()
+        if soft in ("a lot", "a ton", "a few notches"):
+            return 25
+        if soft:
+            return 5
+        return 10
+
+    @staticmethod
+    def _handle_volume_feedback(text):
         match = _RX_LOUDER.match(text)
         if match:
-            return _volume_change("up" if match.group("dir").lower() == "louder" else "down", 10)
+            direction = "up" if match.group("dir").lower() == "louder" else "down"
+            return _volume_change(direction, 10)
         match = _RX_TOO_LOUD.match(text)
-        if match:
-            return _volume_change("down" if match.group("what").lower() in ("loud", "noisy") else "up", 10)
-        if _RX_MUTE.match(text):
-            return _toggle_mute()
+        if not match:
+            return None
+        direction = "down" if match.group("what").lower() in ("loud", "noisy") else "up"
+        return _volume_change(direction, 10)
+
+    @staticmethod
+    def _handle_mute_command(text):
+        return _toggle_mute() if _RX_MUTE.match(text) else None
+
+    def _handle_media_command(self, text):
+        for handler in (self._handle_media_on_off, self._handle_media_verb,
+                        self._handle_media_status, self._handle_media_navigation):
+            reply = handler(text)
+            if reply is not None:
+                return reply
+        return None
+
+    @staticmethod
+    def _handle_media_on_off(text):
         match = _RX_MEDIA_ONOFF.match(text)
-        if match:
-            return _media_action("play" if match.group("onoff").lower() == "on" else "pause", match.group("app"))
+        if not match:
+            return None
+        action = "play" if match.group("onoff").lower() == "on" else "pause"
+        return _media_action(action, match.group("app"))
+
+    @staticmethod
+    def _handle_media_verb(text):
         match = _RX_MEDIA_VERB.match(text)
-        if match:
-            verb = re.sub(r"\s+", " ", match.group("verb").lower())
-            what, app = match.group("what"), match.group("app")
-            ambiguous = (verb in ("play", "stop") and not (what or app)) \
-                or (verb == "stop" and (what or "").lower() in ("it", "this", "that")) \
-                or (verb == "start" and (not what or what.lower() in ("it", "this", "that") or app))
-            if not ambiguous:        # bare "play"/"stop"/"start" could mean anything; "start spotify" launches it
-                pausing = verb.split()[0] in ("pause", "stop", "halt")
-                return _media_action("pause" if pausing else "play", app)
-        if _RX_NOW_PLAYING.match(text):
-            return _now_playing()
+        if not match:
+            return None
+        verb = re.sub(r"\s+", " ", match.group("verb").lower())
+        what, app = match.group("what"), match.group("app")
+        if Productivity._ambiguous_media_verb(verb, what, app):
+            return None
+        pausing = verb.split()[0] in ("pause", "stop", "halt")
+        return _media_action("pause" if pausing else "play", app)
+
+    @staticmethod
+    def _ambiguous_media_verb(verb, what, app):
+        return (Productivity._is_bare_media_action(verb, what, app)
+                or Productivity._is_vague_media_stop(verb, what)
+                or Productivity._is_vague_media_start(verb, what, app))
+
+    @staticmethod
+    def _is_bare_media_action(verb, what, app):
+        return verb in ("play", "stop") and not (what or app)
+
+    @staticmethod
+    def _is_vague_media_stop(verb, what):
+        return verb == "stop" and (what or "").lower() in ("it", "this", "that")
+
+    @staticmethod
+    def _is_vague_media_start(verb, what, app):
+        return verb == "start" and (not what or what.lower() in ("it", "this", "that") or app)
+
+    @staticmethod
+    def _handle_media_status(text):
+        return _now_playing() if _RX_NOW_PLAYING.match(text) else None
+
+    @staticmethod
+    def _handle_media_navigation(text):
         if _RX_NEXT.match(text):
             return _media_action("next")
         if _RX_PREVIOUS.match(text):
             return _media_action("prev")
+        return None
+
+    def _handle_desktop_command(self, text):
         if _RX_LOCK.match(text):
             return _lock_screen()
         if _RX_SLEEP.match(text):

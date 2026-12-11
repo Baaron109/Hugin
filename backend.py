@@ -180,10 +180,8 @@ def find_known_genre(value):
     return None, None
 
 
-def update_preferences_from_message(message):
+def _extract_preference_request(message):
     text = message.strip()
-    prefs = memory_mgr.memory["preferences"]
-
     negative_match = re.search(
         r"\b(?:i\s+(?:do\s+not\s+like|don't\s+like|dislike|hate)|"
         r"i\s+am\s+not\s+interested\s+in|i'm\s+not\s+into)\s+(.+)$",
@@ -195,74 +193,91 @@ def update_preferences_from_message(message):
         r"remember\s+(?:that\s+)?i\s+(?:like|love|enjoy|prefer))\s+(.+)$",
         text, re.I
     )
-
     if not negative_match and not positive_match:
-        return (
-            "Tell me what you'd like me to remember. For example, "
-            "'I enjoy astronomy' or 'I dislike horror books'."
-        )
+        return None, None
 
     is_negative = negative_match is not None
     value = clean_value((negative_match or positive_match).group(1))
-    if not value:
-        return "What preference would you like me to remember?"
+    return is_negative, value
 
+
+def _preference_genre(value):
     lowered = value.casefold()
     book_context = bool(re.search(r"\b(book|books|novel|novels|reading|fiction|horror|sci-fi|scifi|fantasy|mystery|thriller)\b", lowered))
     music_context = bool(re.search(r"\b(music|song|songs|artist|artists|band|bands|album|albums|rock|pop|jazz|classical)\b", lowered))
-    
     genre, category = find_known_genre(value)
-
     cleaned_genre = re.sub(
         r"\b(?:books?|novels?|reading|music|songs?|artists?|bands?|albums?)\b",
         " ", value, flags=re.I
     )
     cleaned_genre = clean_value(cleaned_genre)
-
     if genre is None and cleaned_genre:
         category = "music_genres" if music_context else "book_genres"
         genre = cleaned_genre
+    return genre, category
 
+
+def _save_genre_preference(genre, category, is_negative):
+    prefs = memory_mgr.memory["preferences"]
     with PROCESS_LOCK:
-        if genre:
-            if is_negative:
-                if genre.casefold() not in [str(item).casefold() for item in prefs["disliked_genres"]]:
-                    prefs["disliked_genres"].append(genre)
-                for key in ("book_genres", "music_genres"):
-                    prefs[key] = [
-                        item for item in prefs[key]
-                        if str(item).casefold() != genre.casefold()
-                    ]
-                memory_mgr.save_memory()
-                return f"I'll remember that you dislike {genre}."
-
-            if genre.casefold() not in [str(item).casefold() for item in prefs[category]]:
-                prefs[category].append(genre)
-            prefs["disliked_genres"] = [
-                item for item in prefs["disliked_genres"]
-                if str(item).casefold() != genre.casefold()
-            ]
-            memory_mgr.save_memory()
-            label = "book" if category == "book_genres" else "music"
-            return f"I'll remember that you enjoy {genre} {label}."
-
         if is_negative:
-            return "I can currently save disliked book or music genres. Which genre did you mean?"
+            if genre.casefold() not in [str(item).casefold() for item in prefs["disliked_genres"]]:
+                prefs["disliked_genres"].append(genre)
+            for key in ("book_genres", "music_genres"):
+                prefs[key] = [
+                    item for item in prefs[key]
+                    if str(item).casefold() != genre.casefold()
+                ]
+            memory_mgr.save_memory()
+            return f"I'll remember that you dislike {genre}."
 
-        interest = re.sub(
-            r"\b(?:books?|novels?|reading|music|songs?|artists?|bands?|albums?)\b",
-            " ", value, flags=re.I
-        )
-        interest = clean_value(interest)
-        if not interest or len(interest.split()) > 5:
-            return "I couldn't identify a concise interest. Try saying, 'I am interested in astronomy'."
+        if genre.casefold() not in [str(item).casefold() for item in prefs[category]]:
+            prefs[category].append(genre)
+        prefs["disliked_genres"] = [
+            item for item in prefs["disliked_genres"]
+            if str(item).casefold() != genre.casefold()
+        ]
+        memory_mgr.save_memory()
+    label = "book" if category == "book_genres" else "music"
+    return f"I'll remember that you enjoy {genre} {label}."
 
+
+def _save_interest_preference(value):
+    interest = re.sub(
+        r"\b(?:books?|novels?|reading|music|songs?|artists?|bands?|albums?)\b",
+        " ", value, flags=re.I
+    )
+    interest = clean_value(interest)
+    if not interest or len(interest.split()) > 5:
+        return "I couldn't identify a concise interest. Try saying, 'I am interested in astronomy'."
+
+    prefs = memory_mgr.memory["preferences"]
+    with PROCESS_LOCK:
         if interest.casefold() not in [str(item).casefold() for item in prefs["interests"]]:
             prefs["interests"].append(interest)
             memory_mgr.save_memory()
             return f"I'll remember that you're interested in {interest}."
+    return f"I already have {interest} in your interests."
 
-        return f"I already have {interest} in your interests."
+
+def update_preferences_from_message(message):
+    # Preserve the original eager validation of the preferences structure.
+    _ = memory_mgr.memory["preferences"]
+    is_negative, value = _extract_preference_request(message)
+    if is_negative is None:
+        return (
+            "Tell me what you'd like me to remember. For example, "
+            "'I enjoy astronomy' or 'I dislike horror books'."
+        )
+    if not value:
+        return "What preference would you like me to remember?"
+
+    genre, category = _preference_genre(value)
+    if genre:
+        return _save_genre_preference(genre, category, is_negative)
+    if is_negative:
+        return "I can currently save disliked book or music genres. Which genre did you mean?"
+    return _save_interest_preference(value)
 
 def get_preferences_summary():
     with PROCESS_LOCK:
@@ -528,73 +543,80 @@ def get_saved_location():
         return f"Your saved location is {city}, {country}."
 
 
-def update_location_from_message(message):
+def _extract_location_place(message):
     patterns = [
         r"\b(?:remember|save|set|change|update)\s+(?:that\s+)?(?:my\s+)?location"
         r"(?:\s+is|\s+to|\s+as)\s+(.+)$",
         r"\bmy\s+location\s+is\s+(.+)$",
         r"\b(?:i\s+live\s+in|i'm\s+based\s+in|i\s+am\s+based\s+in)\s+(.+)$"
     ]
-
-    place = None
     for pattern in patterns:
         match = re.search(pattern, message.strip(), re.I)
         if match:
-            place = clean_value(match.group(1))
-            break
+            return clean_value(match.group(1))
+    return None
 
+
+def _select_location_result(results, requested_filter):
+    if not results:
+        return None
+    if not requested_filter:
+        return results[0]
+    matches = [
+        result for result in results
+        if requested_filter.casefold() in result.get("country", "").casefold()
+        or requested_filter.casefold() in result.get("country_code", "").casefold()
+        or requested_filter.casefold() in result.get("admin1", "").casefold()
+    ]
+    return matches[0] if matches else results[0]
+
+
+def _lookup_location(city):
+    response = requests.get(
+        "https://geocoding-api.open-meteo.com/v1/search",
+        params={"name": city, "count": 10, "language": "en", "format": "json"},
+        headers=HEADERS,
+        timeout=10
+    )
+    response.raise_for_status()
+    return response.json().get("results", [])
+
+
+def _save_location_result(selected, city, requested_filter):
+    new_location = {
+        "city": selected.get("name", city),
+        "country": selected.get("country") or selected.get("admin1") or requested_filter or "",
+        "latitude": selected["latitude"],
+        "longitude": selected["longitude"]
+    }
+    with PROCESS_LOCK:
+        memory_mgr.memory["user_profile"]["location"] = new_location
+        memory_mgr.save_memory()
+    return new_location
+
+
+def update_location_from_message(message):
+    place = _extract_location_place(message)
     if not place:
         return "Tell me the city you'd like me to save, for example, 'Save my location as London' or 'I live in London, England'."
 
     parts = [part.strip() for part in place.split(",")]
     if len(parts) > 2 or not parts[0]:
         return "Please use the format 'City, Country' or just provide the city name."
-
     city = parts[0]
     requested_filter = parts[1] if len(parts) == 2 else None
 
     try:
-        response = requests.get(
-            "https://geocoding-api.open-meteo.com/v1/search",
-            params={"name": city, "count": 10, "language": "en", "format": "json"},
-            headers=HEADERS,
-            timeout=10
-        )
-        response.raise_for_status()
-        results = response.json().get("results", [])
-
+        results = _lookup_location(city)
         if not results:
             return f"I couldn't find a location called {city}."
-
-        selected = None
-        if requested_filter:
-            matches = [
-                r for r in results
-                if requested_filter.casefold() in r.get("country", "").casefold()
-                or requested_filter.casefold() in r.get("country_code", "").casefold()
-                or requested_filter.casefold() in r.get("admin1", "").casefold()
-            ]
-            selected = matches[0] if matches else results[0]
-        else:
-            selected = results[0]
-
-        new_location = {
-            "city": selected.get("name", city),
-            "country": selected.get("country") or selected.get("admin1") or requested_filter or "",
-            "latitude": selected["latitude"],
-            "longitude": selected["longitude"]
-        }
-
-        with PROCESS_LOCK:
-            memory_mgr.memory["user_profile"]["location"] = new_location
-            memory_mgr.save_memory()
-
+        selected = _select_location_result(results, requested_filter)
+        new_location = _save_location_result(selected, city, requested_filter)
         return (
             f"Location updated successfully. I'll now use "
             f"{new_location['city']}, {new_location['country']} "
             "for weather and location-based features."
         )
-
     except requests.RequestException as error:
         print("Location lookup error:", error)
         return "I couldn't look up that location right now. Please check your connection and try again."
@@ -812,6 +834,21 @@ WEEKDAYS = {
 }
 
 
+def _weekday_weather_target(text):
+    for day_name, target_weekday in WEEKDAYS.items():
+        if not re.search(rf"\b(?:on\s+|this\s+|next\s+)?{day_name}\b", text):
+            continue
+        today_weekday = datetime.now().weekday()
+        offset = (target_weekday - today_weekday) % 7
+        if offset == 0:
+            if re.search(rf"\b(?:next|on)\s+{day_name}\b", text):
+                offset = 7
+            else:
+                return "current", None
+        return "day", offset
+    return None
+
+
 def _parse_weather_target(message):
     text = message.casefold().strip()
     if not text:
@@ -830,18 +867,8 @@ def _parse_weather_target(message):
             return "day", offset
         return "out_of_range", None
 
-    for day_name, target_weekday in WEEKDAYS.items():
-        if re.search(rf"\b(?:on\s+|this\s+|next\s+)?{day_name}\b", text):
-            today_weekday = datetime.now().weekday()
-            offset = (target_weekday - today_weekday) % 7
-            if offset == 0:
-                if re.search(rf"\b(?:next|on)\s+{day_name}\b", text):
-                    offset = 7
-                else:
-                    return "current", None
-            return "day", offset
-
-    return "current", None
+    weekday_target = _weekday_weather_target(text)
+    return weekday_target if weekday_target is not None else ("current", None)
 
 
 def get_weather(message="", force_today=False):
@@ -1518,19 +1545,23 @@ _SHORTCUT_CACHE = None
 IGNORED_DIRS = {"node_modules", ".git", ".venv", "venv", "__pycache__", ".idea", ".vscode", "appdata", "$recycle.bin", "windows"}
 
 
+def _iter_shortcut_entries(base_path):
+    supported_extensions = (".lnk", ".url", ".appref-ms")
+    for root, _dirs, files in os.walk(base_path):
+        for filename in files:
+            if not filename.casefold().endswith(supported_extensions):
+                continue
+            yield os.path.splitext(filename)[0], os.path.join(root, filename)
+
+
 def _start_menu_shortcuts():
     start_menu_paths = [
         os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs"),
         os.path.expandvars(r"%AppData%\Microsoft\Windows\Start Menu\Programs")
     ]
     for base_path in start_menu_paths:
-        if not os.path.isdir(base_path):
-            continue
-        for root, _dirs, files in os.walk(base_path):
-            for filename in files:
-                if filename.casefold().endswith((".lnk", ".url", ".appref-ms")):
-                    yield os.path.splitext(filename)[0], os.path.join(root, filename)
-
+        if os.path.isdir(base_path):
+            yield from _iter_shortcut_entries(base_path)
 
 def _get_cached_shortcuts():
     global _SHORTCUT_CACHE
@@ -1539,34 +1570,53 @@ def _get_cached_shortcuts():
     return _SHORTCUT_CACHE
 
 
+def _prepare_search_directories(directories, current_depth, max_depth):
+    if current_depth >= max_depth:
+        return []
+    return [directory for directory in directories
+            if not directory.startswith(".") and directory.casefold() not in IGNORED_DIRS]
+
+
+def _match_search_entries(root, directories, files, target_lower):
+    partial_folder = None
+    partial_file = None
+    for directory in directories:
+        lowered = directory.casefold()
+        path = os.path.join(root, directory)
+        if lowered == target_lower:
+            return (path, "folder"), partial_folder, partial_file
+        if partial_folder is None and target_lower in lowered:
+            partial_folder = path
+
+    for filename in files:
+        lowered = filename.casefold()
+        stem_lower = Path(filename).stem.casefold()
+        path = os.path.join(root, filename)
+        if lowered == target_lower or stem_lower == target_lower:
+            return (path, "file"), partial_folder, partial_file
+        if partial_file is None and target_lower in lowered:
+            partial_file = path
+    return None, partial_folder, partial_file
+
+
 def _fast_find_target(roots, target_name, max_depth=4):
     target_lower = target_name.casefold()
     partial_folder = None
     partial_file = None
-
     for base in roots:
         base_depth = len(Path(base).parts)
         for root, dirs, files in os.walk(base):
             current_depth = len(Path(root).parts) - base_depth
-            if current_depth >= max_depth:
-                dirs[:] = []
-            else:
-                dirs[:] = [d for d in dirs if not d.startswith(".") and d.casefold() not in IGNORED_DIRS]
-
-            for d in dirs:
-                d_lower = d.casefold()
-                if d_lower == target_lower:
-                    return os.path.join(root, d), "folder"
-                if partial_folder is None and target_lower in d_lower:
-                    partial_folder = os.path.join(root, d)
-
-            for f in files:
-                stem_lower = Path(f).stem.casefold()
-                f_lower = f.casefold()
-                if f_lower == target_lower or stem_lower == target_lower:
-                    return os.path.join(root, f), "file"
-                if partial_file is None and target_lower in f_lower:
-                    partial_file = os.path.join(root, f)
+            dirs[:] = _prepare_search_directories(dirs, current_depth, max_depth)
+            exact, found_folder, found_file = _match_search_entries(
+                root, dirs, files, target_lower
+            )
+            if exact:
+                return exact
+            if partial_folder is None:
+                partial_folder = found_folder
+            if partial_file is None:
+                partial_file = found_file
 
     if partial_folder:
         return partial_folder, "folder"
@@ -1574,35 +1624,35 @@ def _fast_find_target(roots, target_name, max_depth=4):
         return partial_file, "file"
     return None, None
 
+def _open_known_folder(raw_target):
+    if re.search(r"[\\/:]", raw_target):
+        return None, raw_target
+    cleaned = strip_determiners(raw_target) or raw_target
+    folder_word = re.sub(r"\s+(?:folder|directory|dir)$", "", cleaned, flags=re.I).casefold()
+    if folder_word not in _KNOWN_FOLDERS:
+        return None, cleaned
+    folder = Path.home() / _KNOWN_FOLDERS[folder_word]
+    if not folder.is_dir():
+        return None, cleaned
+    try:
+        os.startfile(str(folder))
+        return f"Opening {folder.name}!", cleaned
+    except OSError as error:
+        return f"I found {folder}, but Windows couldn't open it: {error}", cleaned
 
-def find_and_launch_app(app_name):
-    raw_target = str(app_name).strip().strip(chr(34) + chr(39) + "“”")
-    if not raw_target:
-        return "Tell me which application, file, or folder you'd like me to open."
 
-    # "the calculator app" -> "calculator", "my downloads folder" -> Downloads
-    if not re.search(r"[\\/:]", raw_target):
-        cleaned = strip_determiners(raw_target) or raw_target
-        folder_word = re.sub(r"\s+(?:folder|directory|dir)$", "", cleaned, flags=re.I).casefold()
-        if folder_word in _KNOWN_FOLDERS:
-            folder = Path.home() / _KNOWN_FOLDERS[folder_word]
-            if folder.is_dir():
-                try:
-                    os.startfile(str(folder))
-                    return f"Opening {folder.name}!"
-                except OSError as error:
-                    return f"I found {folder}, but Windows couldn't open it: {error}"
-        raw_target = cleaned
-
+def _open_existing_path(raw_target):
     candidate = Path(os.path.expandvars(os.path.expanduser(raw_target)))
     try:
-        if candidate.exists():
-            os.startfile(str(candidate.resolve()))
-            return f"Opening {candidate.name or str(candidate)}!"
+        if not candidate.exists():
+            return None
+        os.startfile(str(candidate.resolve()))
+        return f"Opening {candidate.name or str(candidate)}!"
     except (OSError, ValueError) as error:
         return f"I found that path, but Windows couldn't open it: {error}"
 
-    target = raw_target.casefold().strip()
+
+def _launch_builtin_app(target, display_target):
     builtin = {
         "notepad": "notepad.exe", "calculator": "calc.exe", "calc": "calc.exe",
         "paint": "mspaint.exe", "file explorer": "explorer.exe", "explorer": "explorer.exe",
@@ -1612,53 +1662,86 @@ def find_and_launch_app(app_name):
         "powershell": "powershell.exe", "snipping tool": "snippingtool.exe", "control panel": "control.exe",
         "settings": "ms-settings:", "windows settings": "ms-settings:",
     }
-    if target in builtin:
-        import subprocess
-        try:
-            if builtin[target].endswith(":"):
-                os.startfile(builtin[target])
-            else:
-                subprocess.Popen([builtin[target]])
-            return f"Opening {raw_target}!"
-        except OSError:
-            pass
+    executable = builtin.get(target)
+    if executable is None:
+        return None
+    import subprocess
+    try:
+        if executable.endswith(":"):
+            os.startfile(executable)
+        else:
+            subprocess.Popen([executable])
+        return f"Opening {display_target}!"
+    except OSError:
+        return None
 
-    shortcuts = _get_cached_shortcuts()
-    if shortcuts:
-        names = [name for name, _path in shortcuts]
-        lowered_names = [name.casefold() for name in names]
-        match = process.extractOne(target, lowered_names, scorer=fuzz.ratio, score_cutoff=78)
-        if not match and len(target) >= 3:
-            # "chrome" -> "Google Chrome": the spoken name is one whole word of the shortcut's name
-            partial = [name for name in lowered_names if re.search(rf"\b{re.escape(target)}\b", name)]
-            if partial:
-                match = (min(partial, key=len), 100)
-        if match:
-            index = lowered_names.index(match[0])
-            display_name, shortcut_path = shortcuts[index]
-            try:
-                os.startfile(shortcut_path)
-                return f"Opening {display_name}!"
-            except OSError:
-                pass
 
+def _matching_shortcut(target, shortcuts):
+    if not shortcuts:
+        return None
+    names = [name for name, _path in shortcuts]
+    lowered_names = [name.casefold() for name in names]
+    match = process.extractOne(target, lowered_names, scorer=fuzz.ratio, score_cutoff=78)
+    if not match and len(target) >= 3:
+        partial = [name for name in lowered_names if re.search(rf"\b{re.escape(target)}\b", name)]
+        if partial:
+            match = (min(partial, key=len), 100)
+    if not match:
+        return None
+    return shortcuts[lowered_names.index(match[0])]
+
+
+def _launch_matching_shortcut(target):
+    match = _matching_shortcut(target, _get_cached_shortcuts())
+    if not match:
+        return None
+    display_name, shortcut_path = match
+    try:
+        os.startfile(shortcut_path)
+        return f"Opening {display_name}!"
+    except OSError:
+        return None
+
+
+def _launch_filesystem_target(raw_target):
     found_path, kind = _fast_find_target(_default_search_roots(), raw_target, max_depth=4)
-    if found_path:
-        try:
-            os.startfile(found_path)
-            return f"Opening {kind} {Path(found_path).name} ({found_path})!"
-        except OSError as error:
-            return f"I found {found_path}, but Windows couldn't open it: {error}"
+    if not found_path:
+        return None
+    try:
+        os.startfile(found_path)
+        return f"Opening {kind} {Path(found_path).name} ({found_path})!"
+    except OSError as error:
+        return f"I found {found_path}, but Windows couldn't open it: {error}"
+
+
+def find_and_launch_app(app_name):
+    raw_target = str(app_name).strip().strip(chr(34) + chr(39) + "“”")
+    if not raw_target:
+        return "Tell me which application, file, or folder you'd like me to open."
+
+    folder_result, raw_target = _open_known_folder(raw_target)
+    if folder_result is not None:
+        return folder_result
+
+    path_result = _open_existing_path(raw_target)
+    if path_result is not None:
+        return path_result
+
+    target = raw_target.casefold().strip()
+    for launch in (
+        lambda: _launch_builtin_app(target, raw_target),
+        lambda: _launch_matching_shortcut(target),
+        lambda: _launch_filesystem_target(raw_target),
+    ):
+        result = launch()
+        if result is not None:
+            return result
 
     return (
         f"I couldn't find '{raw_target}' as a file, folder, or installed application. "
         "You can provide its full path in quotation marks."
     )
 
-
-# ============================================================
-# DESKTOP ACTION ADAPTERS
-# ============================================================
 
 def _extract_quoted_path(message):
     match = re.search(r'["“](.+?)["”]', message)
@@ -1977,19 +2060,7 @@ _yt_load_cache()
 # MAIN 10-STEP MESSAGE PROCESSOR
 # ============================================================
 
-def process_message(message):
-    # 1. Receive the user's message
-    raw_text = (message or "").strip()
-    if not raw_text:
-        return "I didn't catch that."
-
-    if raw_text == "__WEATHER__":
-    	return get_weather(force_today=True)
-
-    if raw_text == "__MORNING__":
-    	return dispatch_intent("morning", raw_text)
-
-    # 2. Clean up text and handle minor spelling mistakes
+def _prepare_message(raw_text):
     text = strip_observer_wake_word(raw_text)
     productivity_reply = productivity.handle(text)
     lookup_result = lookups.handle(text) if productivity_reply is None else None
@@ -1997,115 +2068,131 @@ def process_message(message):
     if cleaned_text != text:
         print(f"[TYPO] {text!r} -> {cleaned_text!r}")
     text = cleaned_text
-    # Same message without the polite wrapping ("can you open the calculator please" -> "open the calculator").
     command_text = fix_command_typos(normalize_command(text, greetings=False))
+    return text, command_text, productivity_reply, lookup_result
 
-    # 3 & 4 & 5. Identify intent, check conversation context, and distinguish command vs chat
-    context = memory_mgr.get_recent_context_summary()
-    
-    reply = None
-    intent = None
-    is_command = False
-    topic = None
-    raw_result = None
 
+def _classify_window_command(command_text):
     lowered_text = command_text.casefold()
-    # "min(3, 4)" / "max(3, 4)" are maths, not window commands.
     math_call = bool(re.search(r"\b(?:min|max)\s*\(", lowered_text))
-    # "how do I minimize a window?" is a question, not an order.
-    is_question = bool(re.match(r"^(?:what|how|why|when|where|who|which|does|do|did|is|are|was|were|should)\b", lowered_text))
-    if productivity_reply is not None:
-        reply = dialogue.wrap_command_response("productivity", productivity_reply, text)
-        intent = "productivity"
-        is_command = True
-        topic = "productivity"
-    elif lookup_result is not None:
-        reply, intent = lookup_result
-        is_command = True
-        topic = "lookup"
-    elif re.search(r"\b(?:list|show|display|see|get)\s+(?:me\s+)?(?:all\s+)?(?:(?:my|the|your)\s+)?(?:open\s+|running\s+)?(?:windows?|apps|applications|programs)\b"
-                   r"|\bwhat\s+(?:windows|apps|applications|programs)\b|\bwhat(?:'s|\s+is)\s+(?:currently\s+)?open\b", lowered_text):
-        raw_result = custom_list_windows()
-        intent = "window_list"
-        is_command = True
-        topic = "windows"
-    elif not math_call and not is_question and re.search(r"\bminimi[sz]e\b|^(?:please\s+)?min\b", lowered_text):
+    is_question = bool(re.match(
+        r"^(?:what|how|why|when|where|who|which|does|do|did|is|are|was|were|should)\b",
+        lowered_text
+    ))
+    if re.search(r"\b(?:list|show|display|see|get)\s+(?:me\s+)?(?:all\s+)?(?:(?:my|the|your)\s+)?(?:open\s+|running\s+)?(?:windows?|apps|applications|programs)\b"
+                 r"|\bwhat\s+(?:windows|apps|applications|programs)\b|\bwhat(?:'s|\s+is)\s+(?:currently\s+)?open\b", lowered_text):
+        return "window_list", custom_list_windows(), "windows"
+
+    if math_call or is_question:
+        return None
+    if re.search(r"\bminimi[sz]e\b|^(?:please\s+)?min\b", lowered_text):
         if re.search(r"\b(?:all|everything|every\s+windows?)\b", lowered_text):
-            raw_result = custom_minimize_all()
-            intent = "window_minimize_all"
-        else:
-            raw_result = custom_minimize_window(command_text)
-            intent = "window_minimize"
-        is_command = True
-        topic = "windows"
-    elif not math_call and not is_question and re.search(r"\bmaximi[sz]e\b|^(?:please\s+)?max\b", lowered_text):
+            return "window_minimize_all", custom_minimize_all(), "windows"
+        return "window_minimize", custom_minimize_window(command_text), "windows"
+    if re.search(r"\bmaximi[sz]e\b|^(?:please\s+)?max\b", lowered_text):
         if re.search(r"\b(?:all|everything|every\s+windows?)\b", lowered_text):
-            raw_result = custom_maximize_all()
-            intent = "window_maximize_all"
-        else:
-            raw_result = custom_maximize_window(command_text)
-            intent = "window_maximize"
-        is_command = True
-        topic = "windows"
-    else:
-        intent, is_command, topic = router.classify(text, context, has_active_riddle=bool(current_riddle))
-        if not is_command and command_text != text:
-            # Retry without the "can you ... please" wrapping so polite phrasing reaches the same commands.
-            alt_intent, alt_is_command, alt_topic = router.classify(command_text, context, has_active_riddle=bool(current_riddle))
-            if alt_is_command and alt_intent is not None:
-                intent, is_command, topic, text = alt_intent, alt_is_command, alt_topic, command_text
+            return "window_maximize_all", custom_maximize_all(), "windows"
+        return "window_maximize", custom_maximize_window(command_text), "windows"
+    return None
 
-    print(f"[ROUTE] mood={dialogue.current_mood} | intent={intent} | cmd={is_command} | topic={topic}")
 
-    # 6 & 7. Execute functional command or generate conversational dialogue
-    if reply is None and is_command and intent is not None:
-        if raw_result is None and "window_" not in intent:
-            raw_result = dispatch_intent(intent, text)
-        if raw_result is not None:
-            memory_mgr.last_command_executed = intent
-            reply = dialogue.wrap_command_response(intent, raw_result, text)
+def _classify_message(text, command_text, context):
+    window_result = _classify_window_command(command_text)
+    if window_result is not None:
+        intent, raw_result, topic = window_result
+        return intent, True, topic, raw_result, text
 
-    if reply is None:
-        if intent == "chat_greeting":
-            reply = dialogue.handle_greeting(text)
-        elif intent == "chat_goodbye":
-            reply = dialogue.handle_goodbye()
-        elif intent == "chat_ack":
-            reply = dialogue.handle_acknowledgement(text, context)
-        elif intent == "chat_smalltalk":
-            reply = dialogue.handle_smalltalk(text)
-        elif intent == "chat_followup_reply":
-            reply = dialogue.handle_followup_reply(text, context)
-        elif intent == "mood_query":
-            reply = dialogue.handle_mood_query()
-        else:
-            sync_rivescript_user()
-            rs_reply = rs.reply("localuser", text)
-            if rs_reply.startswith("EXEC_APP:") and re.match(
-                    r"^(?:EXEC_APP:\s*)?(?:up\b|talking\b|chatting\b|a\s+(?:conversation|chat)\b|the\s+conversation\b|to\s+me\b|with\s+me\b|about\b|more\b|a\s+bit\b|over\b|again\b)",
-                    rs_reply, re.I):
-                # "start talking" / "open up to me" are chat, not an app to launch
-                reply = dialogue.handle_fallback(text, "I'm not sure how to respond to that.", context)
-                reply = personalize_reply(reply)
-            elif rs_reply.startswith("EXEC_APP:"):
-                app = rs_reply.replace("EXEC_APP:", "").strip()
-                raw_result = find_and_launch_app(app)
-                reply = dialogue.wrap_command_response("app_launch", raw_result, text)
-            else:
-                reply = dialogue.handle_fallback(text, rs_reply, context)
-                reply = personalize_reply(reply)
+    intent, is_command, topic = router.classify(
+        text, context, has_active_riddle=bool(current_riddle)
+    )
+    if not is_command and command_text != text:
+        alt_intent, alt_is_command, alt_topic = router.classify(
+            command_text, context, has_active_riddle=bool(current_riddle)
+        )
+        if alt_is_command and alt_intent is not None:
+            return alt_intent, alt_is_command, alt_topic, None, command_text
+    return intent, is_command, topic, None, text
 
-    # 8. Update short-term memory
+
+def _execute_classified_command(intent, is_command, text, raw_result):
+    if not is_command or intent is None:
+        return None
+    if raw_result is None and "window_" not in intent:
+        raw_result = dispatch_intent(intent, text)
+    if raw_result is None:
+        return None
+    memory_mgr.last_command_executed = intent
+    return dialogue.wrap_command_response(intent, raw_result, text)
+
+
+def _generate_message_reply(intent, text, context):
+    handlers = {
+        "chat_greeting": lambda: dialogue.handle_greeting(text),
+        "chat_goodbye": dialogue.handle_goodbye,
+        "chat_ack": lambda: dialogue.handle_acknowledgement(text, context),
+        "chat_smalltalk": lambda: dialogue.handle_smalltalk(text),
+        "chat_followup_reply": lambda: dialogue.handle_followup_reply(text, context),
+        "mood_query": dialogue.handle_mood_query,
+    }
+    handler = handlers.get(intent)
+    if handler:
+        return handler()
+
+    sync_rivescript_user()
+    rs_reply = rs.reply("localuser", text)
+    if rs_reply.startswith("EXEC_APP:") and re.match(
+        r"^(?:EXEC_APP:\s*)?(?:up\b|talking\b|chatting\b|a\s+(?:conversation|chat)\b|the\s+conversation\b|to\s+me\b|with\s+me\b|about\b|more\b|a\s+bit\b|over\b|again\b)",
+        rs_reply, re.I
+    ):
+        reply = dialogue.handle_fallback(text, "I'm not sure how to respond to that.", context)
+        return personalize_reply(reply)
+    if rs_reply.startswith("EXEC_APP:"):
+        app = rs_reply.replace("EXEC_APP:", "").strip()
+        raw_result = find_and_launch_app(app)
+        return dialogue.wrap_command_response("app_launch", raw_result, text)
+    reply = dialogue.handle_fallback(text, rs_reply, context)
+    return personalize_reply(reply)
+
+
+def _record_message_turn(text, reply, intent, topic, is_command):
     memory_mgr.record_turn(text, reply, intent, topic)
-
-    # 9. Save relevant long-term memories (avoid saving trivial noise)
     memory_mgr.touch_interaction()
     if topic and topic not in ("identity", "memory", "apps", "files", "windows", "productivity", "lookup"):
         memory_mgr.record_topic_mention(topic, snippet=text if not is_command else None)
-
-    # 10. Update the creature's mood
     dialogue.update_mood_after_turn(intent, text)
 
+
+def process_message(message):
+    raw_text = (message or "").strip()
+    if not raw_text:
+        return "I didn't catch that."
+    if raw_text == "__WEATHER__":
+        return get_weather(force_today=True)
+    if raw_text == "__MORNING__":
+        return dispatch_intent("morning", raw_text)
+
+    text, command_text, productivity_reply, lookup_result = _prepare_message(raw_text)
+    context = memory_mgr.get_recent_context_summary()
+    if productivity_reply is not None:
+        reply = dialogue.wrap_command_response("productivity", productivity_reply, text)
+        intent, is_command, topic = "productivity", True, "productivity"
+        raw_result = None
+    elif lookup_result is not None:
+        reply, intent = lookup_result
+        is_command, topic, raw_result = True, "lookup", None
+    else:
+        intent, is_command, topic, raw_result, text = _classify_message(
+            text, command_text, context
+        )
+        reply = None
+
+    print(f"[ROUTE] mood={dialogue.current_mood} | intent={intent} | cmd={is_command} | topic={topic}")
+    if reply is None:
+        reply = _execute_classified_command(intent, is_command, text, raw_result)
+    if reply is None:
+        reply = _generate_message_reply(intent, text, context)
+
+    _record_message_turn(text, reply, intent, topic, is_command)
     return reply
 
 

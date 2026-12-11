@@ -36,6 +36,18 @@ _CALC_ROUTER_NL_RE = re.compile(
 _CALC_ROUTER_CONSTANT_RE = re.compile(r"\b(?:pi|tau|e)\b", re.I)
 
 
+def _has_natural_language_calculation(value: str) -> bool:
+    """Recognise spoken arithmetic and named calculator functions."""
+    if _CALC_ROUTER_WORD_OPERATOR_RE.search(value):
+        return bool(re.search(r"\d", value))
+    if _CALC_ROUTER_FUNC_WORD_RE.search(value) or _CALC_ROUTER_NL_RE.search(value):
+        return True
+    return bool(
+        _CALC_ROUTER_CONSTANT_RE.search(value)
+        and re.search(r"\d|[+\-*/^]", value)
+    )
+
+
 def _looks_like_calculation(text: str) -> bool:
     """Recognise expressions and the natural-language forms handled by calculate()."""
     value = text.strip().casefold()
@@ -50,12 +62,7 @@ def _looks_like_calculation(text: str) -> bool:
     if _CALC_ROUTER_RAW_RE.fullmatch(value):
         return bool(re.search(r"\d", value) or _CALC_ROUTER_CONSTANT_RE.search(value))
 
-    # Natural-language arithmetic requires numeric operands to avoid matching casual prose.
-    if _CALC_ROUTER_WORD_OPERATOR_RE.search(value):
-        return bool(re.search(r"\d", value))
-    if _CALC_ROUTER_FUNC_WORD_RE.search(value) or _CALC_ROUTER_NL_RE.search(value):
-        return True
-    if _CALC_ROUTER_CONSTANT_RE.search(value) and re.search(r"\d|[+\-*/^]", value):
+    if _has_natural_language_calculation(value):
         return True
 
     # Explicit calculator verbs are valid even when the expression is malformed;
@@ -96,6 +103,8 @@ TYPO_VOCABULARY = [
     "hello", "morning", "afternoon", "evening", "goodbye", "thanks", "interesting",
     "bored", "hobbies", "hobby", "favourite", "favorite", "mood", "feeling"
 ]
+
+_TYPO_VOCABULARY_SET = frozenset(TYPO_VOCABULARY)
 
 _PRESERVE_TAIL_RE = re.compile(
     r"^(.*?\b(?:my\s+name\s+is|call\s+me|your\s+name\s+is|call\s+yourself|name\s+(?:you|the\s+observer|my\s+observer)|"
@@ -226,7 +235,7 @@ def _correct_segment(segment: str) -> str:
             corrected.append(token)
             continue
         lowered = token.casefold()
-        if lowered in TYPO_VOCABULARY:
+        if lowered in _TYPO_VOCABULARY_SET:
             corrected.append(token)
             continue
         match = process.extractOne(lowered, TYPO_VOCABULARY, scorer=fuzz.ratio, score_cutoff=82)
@@ -356,23 +365,55 @@ class IntentRouter:
         text = raw.casefold()
         norm = text.replace("\u2019", "'")
 
-        # 1. Desktop Actions (Window Management)
+        for classifier in (
+            self._classify_priority_intents,
+            self._classify_contextual_intents,
+            self._classify_fallback_intents,
+        ):
+            result = classifier(raw, norm, text, context, has_active_riddle)
+            if result is not None:
+                return result
+
+        return None, False, None
+
+    def _classify_priority_intents(self, raw, norm, text, context, has_active_riddle):
+        """Run high-priority desktop, identity, preference, and riddle rules."""
+        result = self._classify_desktop_intent(raw, norm, text)
+        if result is not None:
+            return result
+        result = self._classify_identity_memory_intent(raw, norm, text)
+        if result is not None:
+            return result
+        result = self._classify_location_preferences_intent(text)
+        if result is not None:
+            return result
+        result = self._classify_app_launch_intent(raw)
+        if result is not None:
+            return result
+        return self._classify_riddle_intent(raw, norm, text, has_active_riddle)
+
+    def _classify_desktop_intent(self, raw, norm, text):
         if re.search(r"\b(minimi[sz]e)\b", text) and re.search(r"\b(all|every)\b", text):
             return "window_minimize_all", True, "windows"
         if re.search(r"\b(show|list|display)\b", text) and re.search(r"\b(open )?windows?\b", text):
             return "window_list", True, "windows"
 
-        # 1a. Desktop file actions (search, summarise)
         file_intent = self._desktop_file_intent(raw, norm)
         if file_intent:
             return file_intent, True, "files"
 
-        # 1b. Calculator: route math before broad keyword/fuzzy intent checks.
-        # This also ensures min(...) and max(...) are treated as math functions.
+        # Keep calculator recognition ahead of broad identity and keyword rules.
         if _looks_like_calculation(raw):
             return "calculator", True, "math"
+        return None
 
-        # 2. Observer & user identity
+    def _classify_identity_memory_intent(self, raw, norm, text):
+        result = self._classify_identity_intent(raw, norm, text)
+        if result is not None:
+            return result
+        return self._classify_memory_intent(norm)
+
+    def _classify_identity_intent(self, raw, norm, text):
         if self.helpers["is_observer_update_request"](raw):
             return "observer_update", True, "identity"
         if self.helpers["observer_reference_re"].search(norm):
@@ -388,87 +429,121 @@ class IntentRouter:
             if re.search(r"\b(what|who|how|do\s+you|tell|say|show)\b", text):
                 return "name_query", True, "identity"
             return "name_update", True, "identity"
+        return None
 
-        # 3. Explicit long-term memory management (facts, corrections, forgetting)
-        if re.match(r"^(?:actually[,\s]+)?(?:correct|update|change)\s+(?:memory|fact|that)\b", norm) or re.search(
-            r"\bchange\s+.+?\s+to\s+.+$", norm
-        ) and re.search(r"\b(memory|fact|note|remembered)\b", norm):
+    def _classify_memory_intent(self, norm):
+        memory_correction = re.match(
+            r"^(?:actually[,\s]+)?(?:correct|update|change)\s+(?:memory|fact|that)\b", norm
+        ) or (
+            re.search(r"\bchange\s+.+?\s+to\s+.+$", norm)
+            and re.search(r"\b(memory|fact|note|remembered)\b", norm)
+        )
+        if memory_correction:
             return "memory_correct", True, "memory"
 
-        if re.match(r"^(?:please\s+)?(?:remember\s+(?:that|this)|make\s+a\s+note\s+that|note\s+that)\s+(.+)$", norm):
-            # If it's a standard preference like "remember that I like X", let preferences_update handle it
+        if re.match(
+            r"^(?:please\s+)?(?:remember\s+(?:that|this)|make\s+a\s+note\s+that|note\s+that)\s+(.+)$",
+            norm,
+        ):
+            # Standard preferences are handled by the preference rules below.
             if not re.search(r"\bremember\s+(?:that\s+)?i\s+(?:like|love|enjoy|prefer|dislike|hate)\b", norm):
                 return "memory_remember_fact", True, "memory"
 
-        if re.search(r"\b(what\s+do\s+you\s+remember|what\s+do\s+you\s+know\s+about\s+me|show\s+(?:me\s+)?(?:your\s+)?memor(?:y|ies))\b", norm):
+        if re.search(
+            r"\b(what\s+do\s+you\s+remember|what\s+do\s+you\s+know\s+about\s+me|show\s+(?:me\s+)?(?:your\s+)?memor(?:y|ies))\b",
+            norm,
+        ):
             return "memory_query", True, "memory"
 
         if re.match(r"^(?:please\s+)?forget\s+(?:about\s+|that\s+)?(.+)$", norm):
             if not re.search(r"\b(my\s+name|your\s+name|my\s+preferences|my\s+interests|location)\b", norm):
                 return "memory_forget", True, "memory"
+        return None
 
-        # 4. Location & preferences
+    def _classify_location_preferences_intent(self, text):
         has_location = bool(re.search(r"\b(location|city|town|country|live in|based in|moved to)\b", text))
-        has_preferences = bool(re.search(
-            r"\b(preference|preferences|interest|interests|genre|genres|like|love|enjoy|prefer|dislike|hate)\b",
-            text
-        ))
         has_change = bool(re.search(r"\b(remember|save|set|change|update|switch|move|clear|forget|delete|remove)\b", text))
         has_question = bool(re.search(r"\b(what|where|which|show|list|tell|display|do you know)\b", text))
 
-        if has_location and (has_change or re.search(r"\b(?:i\s+live\s+in|i'm\s+based\s+in|i\s+am\s+based\s+in|moved\s+to)\b", text)):
+        if has_location and (
+            has_change
+            or re.search(r"\b(?:i\s+live\s+in|i'm\s+based\s+in|i\s+am\s+based\s+in|moved\s+to)\b", text)
+        ):
             return "location_update", True, "location"
         if has_location and has_question and not has_change:
             return "location_query", True, "location"
 
-        if re.search(
+        preference_request = re.search(
             r"\b(i\s+(?:really\s+)?(?:like|love|enjoy|prefer|dislike|hate|do\s+not\s+like|don't\s+like|don't\s+enjoy)|"
             r"i\s+am\s+not\s+interested\s+in|i'm\s+not\s+(?:interested\s+in|into)|"
             r"remember\s+(?:that\s+)?i\s+(?:like|love|enjoy|prefer|dislike|hate|do\s+not\s+like|don't\s+like))\b",
-            text
-        ):
-            # Guard against conversational phrases triggering preference storage
-            if not re.search(r"\b(talking\s+to\s+you|chatting|this\s+weather|that\s+joke)\b", text):
-                return "preferences_update", True, "preferences"
+            text,
+        )
+        if preference_request and not re.search(r"\b(talking\s+to\s+you|chatting|this\s+weather|that\s+joke)\b", text):
+            return "preferences_update", True, "preferences"
+        return None
 
-        # 5. App launcher (guard against conversational "open up" or "start talking")
+    def _classify_app_launch_intent(self, raw):
         if re.match(
             r"^\s*(?:(?:open|launch|start|run)(?:\s+up)?|fire\s+up|boot\s+up|bring\s+up|pull\s+up)\s+"
             r"(?!(?:up|talking|chatting|a\s+conversation|to\s+me|with\s+me|about|more|a\s+bit|and|for|\d)\b).+$",
-            raw, re.I
+            raw,
+            re.I,
         ):
             return "app_launch", True, "apps"
+        return None
 
-        # 6. Active riddle handling
-        if has_active_riddle:
-            if re.search(r"\b(hints?|clues?)\b", norm):
-                return "riddle_hint", True, "riddle"
-            if re.search(
-                r"\b(give\s*up|giving\s+up|i\s+quit|surrender|stumped|reveal|skip|solution)\b"
-                r"|\b(?:can't|cannot|can\s+not)\s+(?:solve|figure|work)\b"
-                r"|\b(?:what(?:'s|s|\s+is|\s+was)|tell\s+me|show\s+me|just\s+tell\s+me)\s+(?:me\s+)?the\s+answer\b",
-                norm
-            ):
-                return "riddle_reveal", True, "riddle"
-            if re.search(
-                r"^(?:(?:ok|okay|um|hmm|well|so)[\s,]+)*"
-                r"(?:(?:(?:the|my)\s+answer\s+(?:to\s+(?:the|this)\s+riddle\s+)?(?:is|would\s+be|might\s+be))"
-                r"|answer\s*:|i\s+(?:think|guess|bet|reckon)\b|could\s+it\s+be\b|"
-                r"it\s+(?:must|might|could)\s+be\s+|is\s+it\s+(?:a|an|the)\b)",
-                norm
-            ) or len(text) < 60 and not self.GREETING_RE.match(raw) and not self.GOODBYE_RE.match(raw):
-                return "riddle_answer", True, "riddle"
+    def _classify_riddle_intent(self, raw, norm, text, has_active_riddle):
+        if not has_active_riddle:
+            return None
+        if re.search(r"\b(hints?|clues?)\b", norm):
+            return "riddle_hint", True, "riddle"
+        if re.search(
+            r"\b(give\s*up|giving\s+up|i\s+quit|surrender|stumped|reveal|skip|solution)\b"
+            r"|\b(?:can't|cannot|can\s+not)\s+(?:solve|figure|work)\b"
+            r"|\b(?:what(?:'s|s|\s+is|\s+was)|tell\s+me|show\s+me|just\s+tell\s+me)\s+(?:me\s+)?the\s+answer\b",
+            norm,
+        ):
+            return "riddle_reveal", True, "riddle"
+        if self._looks_like_riddle_answer(norm, text, raw):
+            return "riddle_answer", True, "riddle"
+        return None
 
-        # 7. Contextual follow-up detection (e.g., "tell me another", "how about tomorrow?", "why?")
+    def _looks_like_riddle_answer(self, norm, text, raw):
+        explicit_answer = re.search(
+            r"^(?:(?:ok|okay|um|hmm|well|so)[\s,]+)*"
+            r"(?:(?:(?:the|my)\s+answer\s+(?:to\s+(?:the|this)\s+riddle\s+)?(?:is|would\s+be|might\s+be))"
+            r"|answer\s*:|i\s+(?:think|guess|bet|reckon)\b|could\s+it\s+be\b|"
+            r"it\s+(?:must|might|could)\s+be\s+|is\s+it\s+(?:a|an|the)\b)",
+            norm,
+        )
+        short_non_greeting = (
+            len(text) < 60
+            and not self.GREETING_RE.match(raw)
+            and not self.GOODBYE_RE.match(raw)
+        )
+        return bool(explicit_answer or short_non_greeting)
+
+    def _classify_contextual_intents(self, raw, norm, text, context, has_active_riddle):
+        result = self._classify_contextual_followup(text, context)
+        if result is not None:
+            return result
+        return self._classify_conversational_intent(raw, norm, text, context)
+
+    def _classify_contextual_followup(self, text, context):
         current_topic = context.get("current_topic")
-        if current_topic == "weather" and re.search(r"\b(tomorrow|tmr|this\s+week|next\s+week|monday|tuesday|wednesday|thursday|friday|saturday|sunday|how\s+about)\b", text):
+        if current_topic == "weather" and re.search(
+            r"\b(tomorrow|tmr|this\s+week|next\s+week|monday|tuesday|wednesday|thursday|friday|saturday|sunday|how\s+about)\b",
+            text,
+        ):
             return "weather", True, "weather"
         if current_topic in ("joke", "fact", "riddle") and re.search(r"\b(another|one\s+more|again|more)\b", text):
             return current_topic, True, current_topic
         if current_topic in ("books", "music") and re.search(r"\b(another|different|something\s+else|more)\b", text):
             return current_topic, True, current_topic
+        return None
 
-        # 8. Pure conversational intents BEFORE broad keyword triggers
+    def _classify_conversational_intent(self, raw, norm, text, context):
         if self.GREETING_RE.match(raw):
             return "chat_greeting", False, None
         if self.GOODBYE_RE.match(raw):
@@ -477,58 +552,70 @@ class IntentRouter:
             return "chat_ack", False, context.get("current_topic")
         if self.SMALLTALK_RE.search(norm):
             return "chat_smalltalk", False, "smalltalk"
+        return self._classify_keyword_intents(text)
 
-        # 9. Functional keyword & synonym checks
+    def _classify_keyword_intents(self, text):
+        result = self._classify_briefing_weather_news(text)
+        if result is not None:
+            return result
+        result = self._classify_joke_riddle_fact(text)
+        if result is not None:
+            return result
+        return self._classify_recommendation_intent(text)
+
+    def _classify_briefing_weather_news(self, text):
         if re.search(r"\b(morning\s+briefing|daily\s+briefing|daily\s+update|daily\s+summary)\b", text):
             return "morning", True, "briefing"
-
         if self._matches_synonyms(text, "weather") and not re.search(r"\b(song|music|book|movie)\b", text):
             return "weather", True, "weather"
-
         if self._matches_synonyms(text, "news") and not re.search(r"\b(good\s+news|bad\s+news\s+is)\b", text):
             return "news", True, "news"
+        return None
 
+    def _classify_joke_riddle_fact(self, text):
         if self._matches_synonyms(text, "joke") and not re.search(r"\bwhat\s+is\s+a\s+joke\b", text):
             return "joke", True, "joke"
-
         if self._matches_synonyms(text, "riddle") and not re.search(r"\bwhat\s+is\s+a\s+riddle\b", text):
             return "riddle", True, "riddle"
-
         if self._matches_synonyms(text, "fact") and re.search(r"\b(tell|give|share|random|interesting|another|some)\b", text):
             return "fact", True, "fact"
+        return None
 
+    def _classify_recommendation_intent(self, text):
         if re.search(r"\b(recommend|suggest|find\s+me|what\s+should\s+i)\b", text):
             if self._matches_synonyms(text, "books"):
                 return "books", True, "books"
             if self._matches_synonyms(text, "music"):
                 return "music", True, "music"
+        return None
 
-        # 10. Calculator fallback (the primary check runs before broad intent rules).
+    def _classify_fallback_intents(self, raw, norm, text, context, has_active_riddle):
         if _looks_like_calculation(raw):
             return "calculator", True, "math"
 
-        # 11. Wikipedia / encyclopedic queries
-        if re.search(
+        encyclopedia_match = re.search(
             r"^(?:(?:hey|hi|hello|ok|okay|so|um|please)[\s,]+)*"
             r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?(?:tell\s+me|explain|describe)\s+)?"
             r"(?:who|what|where|when)(?:'s|s|\s+is|\s+are|\s+was|\s+were)\s+"
             r"(?!(?:my|your|this|that|there|it|he|she|they|we|you|i|up|wrong|happening|going|new|the\s+weather|the\s+news|your\s+mood)\b)\S",
-            norm
-        ) or re.match(r"^(?:explain|describe|define|tell\s+me\s+about|look\s+up)\s+.+$", norm):
-            topic_guess = re.sub(r"^(?:who|what|where|when|explain|describe|define|tell\s+me\s+about|look\s+up)\s+", "", norm).strip(" ?.")
+            norm,
+        ) or re.match(r"^(?:explain|describe|define|tell\s+me\s+about|look\s+up)\s+.+$", norm)
+        if encyclopedia_match:
+            topic_guess = re.sub(
+                r"^(?:who|what|where|when|explain|describe|define|tell\s+me\s+about|look\s+up)\s+",
+                "",
+                norm,
+            ).strip(" ?.")
             return "wikipedia", True, topic_guess or "knowledge"
 
-        # 12. Fuzzy phrase matching fallback for paraphrased commands
         best_intent, best_score = self._fuzzy_match_intent(norm)
         if best_intent and best_score >= 80:
             is_cmd = not best_intent.startswith("chat_")
             return best_intent, is_cmd, best_intent
 
-        # 13. Check if user is answering the creature's previous follow-up question
         if context.get("last_bot_question") and len(raw.split()) <= 15:
             return "chat_followup_reply", False, context.get("current_topic")
-
-        return None, False, None
+        return None
 
     def _matches_synonyms(self, text: str, group_name: str) -> bool:
         words = self.SYNONYM_GROUPS.get(group_name, set())
