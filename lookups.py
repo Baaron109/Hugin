@@ -21,6 +21,7 @@ characters per day.
 """
 
 import html
+import logging
 import os
 import re
 import time
@@ -29,9 +30,12 @@ import requests
 
 from phrasing import fix_command_typos, normalize_command
 
+log = logging.getLogger(__name__)
+
 HEADERS = {"User-Agent": "DesktopCreature/1.0 (personal desktop assistant)"}
 HTTP_TIMEOUT = 6
 RATE_CACHE_SECONDS = 600
+RATE_URLS = ("https://api.frankfurter.dev/v1/latest", "https://api.frankfurter.app/latest")
 
 
 class _Unsupported(Exception):
@@ -190,6 +194,13 @@ def _convert_units(amount, src, dst):
     return amount * factor_a / factor_b
 
 
+def _parse_amount(amount_text):
+    amount_text = (amount_text or "1").lower()
+    if amount_text in ("a", "an", "one"):
+        return 1.0
+    return float(amount_text.replace(",", ""))
+
+
 def _fmt(value):
     if value == 0:
         return "0"
@@ -263,6 +274,14 @@ _LANGUAGES = {
     "malay": "ms", "filipino": "tl", "tagalog": "tl", "swahili": "sw", "latin": "la",
     "irish": "ga", "welsh": "cy", "icelandic": "is", "catalan": "ca", "albanian": "sq",
 }
+def _language_pair(src_name, dst_name):
+    """(source code, target code) for MyMemory; the source is guessed when not given."""
+    dst = _LANGUAGES[dst_name.lower()]
+    if src_name:
+        return _LANGUAGES[src_name.lower()], dst
+    return ("en" if dst != "en" else "Autodetect"), dst
+
+
 _LANG_ALT = "|".join(sorted((re.escape(name) for name in _LANGUAGES), key=len, reverse=True))
 
 # ============================================================
@@ -344,27 +363,28 @@ class Lookups:
     def _h_conversion(self, text):
         text = _RX_CURRENCY_SYMBOL.sub(lambda m: f"{m.group(2)} {_CURRENCY_SYMBOLS[m.group(1)]}", text)
 
-        match = _RX_CONVERT.match(text)
-        if not match:
-            match = _RX_HOW_MANY.match(text)
+        match = _RX_CONVERT.match(text) or _RX_HOW_MANY.match(text)
         if not match:
             return None
 
-        amount_text = (match.group("amt") or "1").lower()
-        amount = 1.0 if amount_text in ("a", "an", "one") else float(amount_text.replace(",", ""))
+        amount = _parse_amount(match.group("amt"))
         src_raw, dst_raw = match.group("src"), match.group("dst")
 
         src_unit, dst_unit = _find_unit(src_raw), _find_unit(dst_raw)
         if src_unit and dst_unit:
-            if src_unit[0] != dst_unit[0]:
-                return f"I can't convert {src_unit[0]} to {dst_unit[0]}. {src_raw.strip()} and {dst_raw.strip()} measure different things."
-            result = _convert_units(amount, src_unit, dst_unit)
-            return f"{_fmt(amount)} {self._label(src_raw, src_unit)} = {_fmt(result)} {self._label(dst_raw, dst_unit)}"
+            return self._convert_known_units(amount, (src_raw, src_unit), (dst_raw, dst_unit))
 
         src_cur, dst_cur = _find_currency(src_raw), _find_currency(dst_raw)
         if src_cur and dst_cur:
             return self._convert_currency(amount, src_cur, dst_cur)
         return None
+
+    def _convert_known_units(self, amount, source, target):
+        (src_raw, src_unit), (dst_raw, dst_unit) = source, target
+        if src_unit[0] != dst_unit[0]:
+            return f"I can't convert {src_unit[0]} to {dst_unit[0]}. {src_raw.strip()} and {dst_raw.strip()} measure different things."
+        result = _convert_units(amount, src_unit, dst_unit)
+        return f"{_fmt(amount)} {self._label(src_raw, src_unit)} = {_fmt(result)} {self._label(dst_raw, dst_unit)}"
 
     @staticmethod
     def _label(raw, unit):
@@ -386,30 +406,44 @@ class Lookups:
 
     def _rate(self, base, quote):
         key = (base, quote)
+        cached = self._cached_rate(key)
+        if cached:
+            return cached
+
+        unsupported = False
+        for url in RATE_URLS:
+            try:
+                rate, date = self._fetch_rate(url, base, quote)
+            except _Unsupported:
+                unsupported = True
+            except _Unavailable:
+                log.debug("rate lookup via %s failed for %s->%s", url, base, quote)
+            else:
+                self._rate_cache[key] = (rate, date, time.time())
+                return rate, date
+        raise (_Unsupported() if unsupported else _Unavailable())
+
+    def _cached_rate(self, key):
         cached = self._rate_cache.get(key)
         if cached and time.time() - cached[2] < RATE_CACHE_SECONDS:
             return cached[0], cached[1]
+        return None
 
-        unsupported = False
-        for url in ("https://api.frankfurter.dev/v1/latest", "https://api.frankfurter.app/latest"):
-            try:
-                response = requests.get(url, params={"base": base, "symbols": quote}, headers=HEADERS, timeout=HTTP_TIMEOUT)
-            except requests.RequestException:
-                continue
-            if response.status_code in (404, 422):
-                unsupported = True
-                continue
-            if not response.ok:
-                continue
-            try:
-                data = response.json()
-                rate = float(data["rates"][quote])
-            except (ValueError, KeyError, TypeError):
-                continue
-            date = data.get("date", "today")
-            self._rate_cache[key] = (rate, date, time.time())
-            return rate, date
-        raise (_Unsupported() if unsupported else _Unavailable())
+    @staticmethod
+    def _fetch_rate(url, base, quote):
+        try:
+            response = requests.get(url, params={"base": base, "symbols": quote}, headers=HEADERS, timeout=HTTP_TIMEOUT)
+        except requests.RequestException:
+            raise _Unavailable()
+        if response.status_code in (404, 422):
+            raise _Unsupported()
+        if not response.ok:
+            raise _Unavailable()
+        try:
+            data = response.json()
+            return float(data["rates"][quote]), data.get("date", "today")
+        except (ValueError, KeyError, TypeError):
+            raise _Unavailable()
 
     # ---------- dictionary / synonyms / antonyms ----------
 
@@ -455,51 +489,73 @@ class Lookups:
         except _Unavailable:
             return "I couldn't reach the dictionary just now. Try again in a moment."
 
+        by_part = self._group_by_part(entries)
+        if not by_part:
+            return f"I found '{word}' but no definitions came with it."
+
+        lines = [f"{word.lower()} {self._first_phonetic(entries)}".strip()]
+        for part, definitions in list(by_part.items())[:3]:
+            lines.extend(self._format_part(part, definitions))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _first_phonetic(entries):
         phonetic = ""
         for entry in entries:
             phonetic = entry.get("phonetic") or next((p.get("text") for p in entry.get("phonetics", []) if p.get("text")), "")
             if phonetic:
                 break
+        return phonetic
 
+    @staticmethod
+    def _group_by_part(entries):
         by_part = {}
         for entry in entries:
             for meaning in entry.get("meanings", []):
                 part = meaning.get("partOfSpeech") or "word"
                 by_part.setdefault(part, []).extend(meaning.get("definitions", []))
+        return by_part
 
-        if not by_part:
-            return f"I found '{word}' but no definitions came with it."
-
-        lines = [f"{word.lower()} {phonetic}".strip()]
-        for part, definitions in list(by_part.items())[:3]:
-            first = definitions[0]
-            lines.append(f"{part}: {first.get('definition', '').strip()}")
-            if first.get("example"):
-                lines.append(f"   e.g. \"{first['example'].strip()}\"")
-            if len(definitions) > 1 and definitions[1].get("definition"):
-                lines.append(f"   also: {definitions[1]['definition'].strip()}")
-        return "\n".join(lines)
+    @staticmethod
+    def _format_part(part, definitions):
+        first = definitions[0]
+        lines = [f"{part}: {first.get('definition', '').strip()}"]
+        if first.get("example"):
+            lines.append(f"   e.g. \"{first['example'].strip()}\"")
+        if len(definitions) > 1 and definitions[1].get("definition"):
+            lines.append(f"   also: {definitions[1]['definition'].strip()}")
+        return lines
 
     def _related(self, word, kind):
         relation = "rel_syn" if kind == "synonyms" else "rel_ant"
         words = self._datamuse({relation: word.lower()})
         if kind == "synonyms" and len(words) < 3:
-            for extra in self._datamuse({"ml": word.lower()}):
-                if extra not in words and extra.lower() != word.lower():
-                    words.append(extra)
+            self._add_similar_meaning(words, word)
         if not words:                                   # last resort: dictionaryapi's own lists
-            try:
-                for entry in self._dictionary_entries(word):
-                    for meaning in entry.get("meanings", []):
-                        words.extend(meaning.get(kind, []))
-                        for definition in meaning.get("definitions", []):
-                            words.extend(definition.get(kind, []))
-            except (_Unsupported, _Unavailable):
-                pass
+            words = self._dictionary_related(word, kind)
         words = list(dict.fromkeys(w for w in words if w.lower() != word.lower()))[:10]
         if not words:
             return f"I couldn't find any {kind} for '{word}'."
         return f"{kind.capitalize()} for {word.lower()}: {', '.join(words)}"
+
+    def _add_similar_meaning(self, words, word):
+        """Top up a short synonym list (in place) with Datamuse's 'means like' matches."""
+        for extra in self._datamuse({"ml": word.lower()}):
+            if extra not in words and extra.lower() != word.lower():
+                words.append(extra)
+
+    def _dictionary_related(self, word, kind):
+        try:
+            entries = self._dictionary_entries(word)
+        except (_Unsupported, _Unavailable):
+            log.debug("dictionaryapi had no %s for %r", kind, word)
+            return []
+        words = []
+        for meaning in (m for entry in entries for m in entry.get("meanings", [])):
+            words.extend(meaning.get(kind, []))
+            for definition in meaning.get("definitions", []):
+                words.extend(definition.get(kind, []))
+        return words
 
     @staticmethod
     def _datamuse(params):
@@ -509,7 +565,7 @@ class Lookups:
             if response.ok:
                 return [item["word"] for item in response.json() if "word" in item]
         except (requests.RequestException, ValueError, KeyError, TypeError):
-            pass
+            log.debug("datamuse lookup failed for %s", params, exc_info=True)
         return []
 
     # ---------- translation ----------
@@ -538,14 +594,18 @@ class Lookups:
         if len(phrase.encode("utf-8")) > 450:
             return "That's too long for me to translate in one go. Try a shorter phrase."
 
-        dst = _LANGUAGES[dst_name.lower()]
-        if src_name:
-            src = _LANGUAGES[src_name.lower()]
-        else:
-            src = "en" if dst != "en" else "Autodetect"
+        src, dst = _language_pair(src_name, dst_name)
         if src == dst:
             return f"That's already {dst_name.lower()}."
 
+        try:
+            translated, status = self._mymemory_request(phrase, src, dst)
+        except _Unavailable:
+            return "I couldn't reach the translation service just now. Try again in a moment."
+        return self._translation_reply(dst_name, translated, status)
+
+    @staticmethod
+    def _mymemory_request(phrase, src, dst):
         params = {"q": phrase, "langpair": f"{src}|{dst}"}
         email = os.environ.get("CREATURE_TRANSLATE_EMAIL")
         if email:
@@ -557,8 +617,11 @@ class Lookups:
             translated = html.unescape(str(data["responseData"]["translatedText"])).strip()
             status = int(data.get("responseStatus", 200))
         except (requests.RequestException, ValueError, KeyError, TypeError):
-            return "I couldn't reach the translation service just now. Try again in a moment."
+            raise _Unavailable()
+        return translated, status
 
+    @staticmethod
+    def _translation_reply(dst_name, translated, status):
         if "MYMEMORY WARNING" in translated.upper() or status == 429:
             return ("I've used up today's free translations. "
                     "They reset daily (set CREATURE_TRANSLATE_EMAIL to raise the limit).")

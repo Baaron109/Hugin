@@ -11,8 +11,51 @@ class DialogueEngine:
 
     MOODS = ("Curious", "Pleased", "Focused", "Quiet", "Calm")
 
+    # Event-driven mood triggers, checked in order: (mood, intents, command must have succeeded)
+    _MOOD_TRIGGERS = (
+        ("Curious", ("wikipedia", "fact", "riddle", "chat_smalltalk", "dictionary", "translation"), False),
+        ("Pleased", ("chat_ack", "joke", "name_update", "preferences_update", "memory_remember_fact"), True),
+        (
+            "Focused",
+            (
+                "calculator", "file_search", "folder_search", "folder_organize", "app_launch",
+                "file_summary", "duplicate_search", "productivity", "conversion",
+            ),
+            False,
+        ),
+    )
+
+    # Greetings keyed on a time-of-day word in the user's message, checked in order
+    _TIME_GREETINGS = (
+        ("morning", (
+            "Good morning{who}! Ready for the day?",
+            "Morning{who}! Hope you slept well.",
+            "Good morning{who}. Would you like your daily briefing or just a quiet chat?",
+        )),
+        ("afternoon", (
+            "Good afternoon{who}! How is your day treating you?",
+            "Afternoon{who}! What's on your mind?",
+        )),
+        ("evening", (
+            "Good evening{who}! Winding down for the day?",
+            "Evening{who}! How did today go?",
+        )),
+    )
+
     def __init__(self, memory_manager):
         self.mem = memory_manager
+        # intent -> handler(intent, raw_result, user_message, mood), used by wrap_command_response
+        self._command_wrappers = {
+            "app_launch": self._wrap_app_launch,
+            "productivity": self._wrap_productivity,
+            "calculator": self._wrap_calculator,
+            "weather": self._wrap_weather,
+            "wikipedia": self._wrap_wikipedia,
+            "books": self._wrap_books_or_music,
+            "music": self._wrap_books_or_music,
+            "joke": self._wrap_joke_or_fact,
+            "fact": self._wrap_joke_or_fact,
+        }
 
     # ------------------------------------------------------------
     # MOOD MANAGEMENT
@@ -38,35 +81,40 @@ class DialogueEngine:
     def update_mood_after_turn(self, intent: str | None, user_msg: str, command_succeeded: bool = True) -> None:
         text = user_msg.casefold()
         with self.mem.lock:
-            state = self.mem.state
-            baseline = state["personality"].get("baseline_mood", "Calm")
+            baseline = self.mem.state["personality"].get("baseline_mood", "Calm")
 
             # Event-driven mood shifts
-            if intent in ("wikipedia", "fact", "riddle", "chat_smalltalk", "dictionary", "translation"):
-                self.shift_mood("Curious", 1)
-                return
-            if intent in ("chat_ack", "joke", "name_update", "preferences_update", "memory_remember_fact") and command_succeeded:
-                self.shift_mood("Pleased", 1)
-                return
-            if intent in ("calculator", "file_search", "folder_search", "folder_organize", "app_launch", "file_summary", "duplicate_search", "productivity", "conversion"):
-                self.shift_mood("Focused", 1)
-                return
-            if len(text.split()) <= 2 and intent in (None, "chat_ack"):
-                self.shift_mood("Quiet", 1)
+            event_mood = self._event_mood(intent, text, command_succeeded)
+            if event_mood:
+                self.shift_mood(event_mood, 1)
                 return
 
             # Gradual decay back toward baseline (Calm)
-            turns = int(state.get("turns_since_mood_shift", 0)) + 1
-            state["turns_since_mood_shift"] = turns
-            if state["mood"] != baseline and turns >= 3:
-                intensity = int(state.get("mood_intensity", 1)) - 1
-                if intensity <= 0:
-                    state["mood"] = baseline
-                    state["mood_intensity"] = 0
-                    state["turns_since_mood_shift"] = 0
-                else:
-                    state["mood_intensity"] = intensity
+            self._decay_toward_baseline(baseline)
             self.mem.save_state()
+
+    def _event_mood(self, intent: str | None, text: str, command_succeeded: bool) -> str | None:
+        """Mood this turn should shift to, or None when the turn is neutral."""
+        for mood, intents, needs_success in self._MOOD_TRIGGERS:
+            if intent in intents and (command_succeeded or not needs_success):
+                return mood
+        if intent in (None, "chat_ack") and len(text.split()) <= 2:
+            return "Quiet"
+        return None
+
+    def _decay_toward_baseline(self, baseline: str) -> None:
+        state = self.mem.state
+        turns = int(state.get("turns_since_mood_shift", 0)) + 1
+        state["turns_since_mood_shift"] = turns
+        if state["mood"] == baseline or turns < 3:
+            return
+        intensity = int(state.get("mood_intensity", 1)) - 1
+        if intensity <= 0:
+            state["mood"] = baseline
+            state["mood_intensity"] = 0
+            state["turns_since_mood_shift"] = 0
+        else:
+            state["mood_intensity"] = intensity
 
     # ------------------------------------------------------------
     # PERSONALITY & ADDRESSING HELPERS
@@ -125,47 +173,41 @@ class DialogueEngine:
 
         # Returning after a long absence (> 4 hours)
         if gap is not None and gap > 14400:
-            callback = self.mem.get_callback_candidate()
-            returning = [
-                f"Welcome back{who}! It's been a little while.",
-                f"Good to see you again{who}! I was just resting quietly.",
-                f"Hey there{who} — nice to have you back."
-            ]
-            reply = random.choice(returning)
-            if callback and self.current_mood != "Quiet":
-                reply += f" Earlier we touched on {callback['label']} — how have things been since?"
-            return reply
+            return self._greet_returning(who)
 
-        # Time-specific greetings
-        hour = datetime.now().hour
-        if "morning" in text:
-            options = [
-                f"Good morning{who}! Ready for the day?",
-                f"Morning{who}! Hope you slept well.",
-                f"Good morning{who}. Would you like your daily briefing or just a quiet chat?"
-            ]
-        elif "afternoon" in text:
-            options = [
-                f"Good afternoon{who}! How is your day treating you?",
-                f"Afternoon{who}! What's on your mind?"
-            ]
-        elif "evening" in text:
-            options = [
-                f"Good evening{who}! Winding down for the day?",
-                f"Evening{who}! How did today go?"
-            ]
-        else:
-            time_hint = "morning" if hour < 12 else ("afternoon" if hour < 18 else "evening")
-            by_mood = {
-                "Quiet": [f"Hey{who}.", f"Hi{who}."],
-                "Focused": [f"Hello{who}. What can I help you with?", f"Hey{who} — ready when you are."],
-                "Curious": [f"Hey{who}! What are we exploring today?", f"Hello{who}! Have you come across anything interesting today?"],
-                "Pleased": [f"Hey{who}! Great to hear from you.", f"Hello{who}! Always happy to chat."],
-                "Calm": [f"Hello{who}! Good {time_hint}.", f"Hey there{who}! How's it going?", f"Hi{who}! What's on your mind?"]
-            }
-            options = by_mood.get(self.current_mood, by_mood["Calm"])
-
+        options = self._time_greeting_options(text, who) or self._mood_greeting_options(who)
         return random.choice(options) + self._maybe_quirk()
+
+    def _greet_returning(self, who: str) -> str:
+        callback = self.mem.get_callback_candidate()
+        returning = [
+            f"Welcome back{who}! It's been a little while.",
+            f"Good to see you again{who}! I was just resting quietly.",
+            f"Hey there{who} — nice to have you back."
+        ]
+        reply = random.choice(returning)
+        if callback and self.current_mood != "Quiet":
+            reply += f" Earlier we touched on {callback['label']} — how have things been since?"
+        return reply
+
+    def _time_greeting_options(self, text: str, who: str) -> list[str]:
+        """Greetings for a time-of-day word in the message (empty if there is none)."""
+        for keyword, templates in self._TIME_GREETINGS:
+            if keyword in text:
+                return [template.format(who=who) for template in templates]
+        return []
+
+    def _mood_greeting_options(self, who: str) -> list[str]:
+        hour = datetime.now().hour
+        time_hint = "morning" if hour < 12 else ("afternoon" if hour < 18 else "evening")
+        by_mood = {
+            "Quiet": [f"Hey{who}.", f"Hi{who}."],
+            "Focused": [f"Hello{who}. What can I help you with?", f"Hey{who} — ready when you are."],
+            "Curious": [f"Hey{who}! What are we exploring today?", f"Hello{who}! Have you come across anything interesting today?"],
+            "Pleased": [f"Hey{who}! Great to hear from you.", f"Hello{who}! Always happy to chat."],
+            "Calm": [f"Hello{who}! Good {time_hint}.", f"Hey there{who}! How's it going?", f"Hi{who}! What's on your mind?"]
+        }
+        return by_mood.get(self.current_mood, by_mood["Calm"])
 
     def handle_goodbye(self) -> str:
         addr = self._get_address()
@@ -325,82 +367,95 @@ class DialogueEngine:
             return raw_result
 
         mood = self.current_mood
+        wrapper = self._command_wrappers.get(intent)
+        if wrapper is None:
+            return raw_result
+        return wrapper(intent, raw_result, user_message, mood)
 
-        # 1. App / file launching natural phrasing
-        if intent == "app_launch":
-            if raw_result.startswith("Opening "):
-                target = raw_result[len("Opening "):].rstrip("!")
-                if mood == "Quiet":
-                    return f"Opening {target}."
-                if mood == "Focused":
-                    return f"Launching {target} now."
-                openers = [
-                    f"Alright, I'll open {target} for you.",
-                    f"Sure thing — launching {target} now.",
-                    f"On it! Opening {target} for you."
-                ]
-                return random.choice(openers)
-            if raw_result.startswith("I couldn't find"):
-                return (
-                    f"{raw_result} Make sure the app is installed or try giving me the exact folder or file path."
-                )
-
-        # 1b. Reminders, timers, lists and notes: short confirmations get a light touch
-        if intent == "productivity":
-            confirmations = ("Okay,", "Timer set", "Alarm set", "Added", "Noted", "Checked off", "Pomodoro started")
-            if mood in ("Quiet", "Focused") or "\n" in raw_result or not raw_result.startswith(confirmations):
-                return raw_result
-            return random.choice(("", "", "Got it! ", "Done! ", "Sure thing. ")) + raw_result
-
-        # 2. Calculator natural phrasing
-        if intent == "calculator":
-            if raw_result.startswith("I couldn't calculate"):
-                return "I couldn't quite parse that math expression. Try something like 'calculate 24 * 7' or '120 divided by 4'."
+    def _wrap_app_launch(self, intent: str, raw_result: str, user_message: str, mood: str) -> str:
+        """App / file launching natural phrasing."""
+        if raw_result.startswith("Opening "):
+            target = raw_result[len("Opening "):].rstrip("!")
             if mood == "Quiet":
-                return f"It's {raw_result}."
+                return f"Opening {target}."
             if mood == "Focused":
-                return f"Result: {raw_result}."
-            phrasings = [
-                f"That works out to {raw_result}.",
-                f"The answer is {raw_result}.",
-                f"Let's see — that equals {raw_result}."
+                return f"Launching {target} now."
+            openers = [
+                f"Alright, I'll open {target} for you.",
+                f"Sure thing — launching {target} now.",
+                f"On it! Opening {target} for you."
             ]
-            return random.choice(phrasings)
+            return random.choice(openers)
+        if raw_result.startswith("I couldn't find"):
+            return (
+                f"{raw_result} Make sure the app is installed or try giving me the exact folder or file path."
+            )
+        return raw_result
 
-        # 3. Weather natural framing + contextual follow-up
-        if intent == "weather" and not raw_result.startswith(("Please tell me", "I couldn't", "I can only")):
-            if mood in ("Curious", "Calm", "Pleased") and "7-day forecast" not in raw_result:
-                followups = [
-                    " Would you like to see the forecast for the rest of the week?",
-                    " Planning to head outside today?",
-                    ""
-                ]
-                return raw_result + random.choice(followups)
+    def _wrap_productivity(self, intent: str, raw_result: str, user_message: str, mood: str) -> str:
+        """Reminders, timers, lists and notes: short confirmations get a light touch."""
+        confirmations = ("Okay,", "Timer set", "Alarm set", "Added", "Noted", "Checked off", "Pomodoro started")
+        if mood in ("Quiet", "Focused") or "\n" in raw_result or not raw_result.startswith(confirmations):
+            return raw_result
+        return random.choice(("", "", "Got it! ", "Done! ", "Sure thing. ")) + raw_result
 
-        # 4. Wikipedia enthusiasm + follow-up
-        if intent == "wikipedia" and not raw_result.startswith(("What topic", "I couldn't")):
-            self.mem.record_topic_mention(user_message, snippet=user_message)
-            enthusiasm = ""
-            if self._is_favourite_topic(None, user_message) and mood != "Quiet":
-                enthusiasm = "Oh, I actually love this topic! "
-            followup = ""
-            if mood == "Curious":
-                followup = "\n\nWould you like to explore a related concept next?"
-            return enthusiasm + raw_result + followup
+    def _wrap_calculator(self, intent: str, raw_result: str, user_message: str, mood: str) -> str:
+        """Calculator natural phrasing."""
+        if raw_result.startswith("I couldn't calculate"):
+            return "I couldn't quite parse that math expression. Try something like 'calculate 24 * 7' or '120 divided by 4'."
+        if mood == "Quiet":
+            return f"It's {raw_result}."
+        if mood == "Focused":
+            return f"Result: {raw_result}."
+        phrasings = [
+            f"That works out to {raw_result}.",
+            f"The answer is {raw_result}.",
+            f"Let's see — that equals {raw_result}."
+        ]
+        return random.choice(phrasings)
 
-        # 5. Books / Music natural enthusiasm + follow-up
-        if intent in ("books", "music") and not raw_result.startswith("I couldn't"):
-            enthusiasm = "Music is one of my favourite topics! " if (intent == "music" and mood != "Quiet") else ""
-            followup = " Let me know if you want another suggestion or a different genre." if mood != "Quiet" else ""
-            return enthusiasm + raw_result + followup
+    def _wrap_weather(self, intent: str, raw_result: str, user_message: str, mood: str) -> str:
+        """Weather natural framing + contextual follow-up."""
+        if raw_result.startswith(("Please tell me", "I couldn't", "I can only")):
+            return raw_result
+        if mood in ("Curious", "Calm", "Pleased") and "7-day forecast" not in raw_result:
+            followups = [
+                " Would you like to see the forecast for the rest of the week?",
+                " Planning to head outside today?",
+                ""
+            ]
+            return raw_result + random.choice(followups)
+        return raw_result
 
-        # 6. Joke / Fact natural follow-up
-        if intent in ("joke", "fact") and not raw_result.startswith("I couldn't"):
-            if mood == "Curious" and intent == "fact":
-                return raw_result + " Want another one?"
-            if mood == "Pleased" and intent == "joke":
-                return raw_result + " Have another one in mind if you want!"
+    def _wrap_wikipedia(self, intent: str, raw_result: str, user_message: str, mood: str) -> str:
+        """Wikipedia enthusiasm + follow-up."""
+        if raw_result.startswith(("What topic", "I couldn't")):
+            return raw_result
+        self.mem.record_topic_mention(user_message, snippet=user_message)
+        enthusiasm = ""
+        if self._is_favourite_topic(None, user_message) and mood != "Quiet":
+            enthusiasm = "Oh, I actually love this topic! "
+        followup = ""
+        if mood == "Curious":
+            followup = "\n\nWould you like to explore a related concept next?"
+        return enthusiasm + raw_result + followup
 
+    def _wrap_books_or_music(self, intent: str, raw_result: str, user_message: str, mood: str) -> str:
+        """Books / Music natural enthusiasm + follow-up."""
+        if raw_result.startswith("I couldn't"):
+            return raw_result
+        enthusiasm = "Music is one of my favourite topics! " if (intent == "music" and mood != "Quiet") else ""
+        followup = " Let me know if you want another suggestion or a different genre." if mood != "Quiet" else ""
+        return enthusiasm + raw_result + followup
+
+    def _wrap_joke_or_fact(self, intent: str, raw_result: str, user_message: str, mood: str) -> str:
+        """Joke / Fact natural follow-up."""
+        if raw_result.startswith("I couldn't"):
+            return raw_result
+        if mood == "Curious" and intent == "fact":
+            return raw_result + " Want another one?"
+        if mood == "Pleased" and intent == "joke":
+            return raw_result + " Have another one in mind if you want!"
         return raw_result
 
     # ------------------------------------------------------------
